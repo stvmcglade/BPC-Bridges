@@ -154,14 +154,14 @@
   }
 
   function printedDimensions(scale) {
-    return value => M.millimetres(value / scale);
+    return value => Math.abs(M.toMillimetres(value / scale)) < .05 ? "0" : M.millimetres(value / scale);
   }
 
   function uniqueProfiles(pieces) {
     const profiles = new Map();
     const pieceIds = new Map();
     for (const piece of pieces) {
-      if (piece.shape === "square") continue;
+      if (piece.stl || piece.shape === "square") continue;
       const vertices = M.timberProfile(piece).map(([x, y]) => [x + piece.l / 2, y + piece.h / 2]);
       const key = JSON.stringify(vertices.map(point => point.map(value => +value.toFixed(7))));
       if (!profiles.has(key)) profiles.set(key, {id: `P${profiles.size + 1}`, vertices, length: piece.l, height: piece.h});
@@ -209,20 +209,23 @@
 
   function labelParts(scene, pieces) {
     const ctx = scene.ctx;
-    const occupied = [];
+    const occupied = scene.dimensionBadge ? [scene.dimensionBadge] : [];
     ctx.save();
+    ctx.font = "bold 15px Arial, sans-serif";
     for (const piece of pieces) {
-      const [x, y] = scene.project([piece.x, piece.y, piece.z]);
+      const [x, y] = scene.project(piece.center);
+      const id = String(piece.id);
+      const half = Math.max(19, ctx.measureText(id).width / 2 + 8);
       let label;
-      for (const offset of [26, 55, 84, 113, 142]) {
+      for (const offset of [26, 55, 84, 113, 142, 171]) {
         const candidates = [[x, y - offset], [x, y + offset], [x - offset, y - 20], [x + offset, y + 20]];
-        label = candidates.find(([a, b]) => a > 30 && a < scene.width - 30 && b > 23 && b < scene.height - 23
-          && occupied.every(([u, v]) => Math.abs(a - u) > 45 || Math.abs(b - v) > 26));
+        label = candidates.find(([a, b]) => a > half + 6 && a < scene.width - half - 6 && b > 23 && b < scene.height - 23
+          && occupied.every(([u, v, width]) => Math.abs(a - u) > half + width + 6 || Math.abs(b - v) > 26));
         if (label) break;
       }
       if (!label) continue;
-      occupied.push(label);
       const [a, b] = label;
+      occupied.push([a, b, half]);
       ctx.beginPath();
       ctx.moveTo(x, y);
       ctx.lineTo(a, b);
@@ -230,36 +233,84 @@
       ctx.strokeStyle = "#dae8ccbd";
       ctx.stroke();
       ctx.beginPath();
-      ctx.roundRect(a - 19, b - 11, 38, 22, 4);
+      ctx.roundRect(a - half, b - 11, 2 * half, 22, 4);
       ctx.fillStyle = "#142f29";
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = "#eff9df";
-      ctx.font = "bold 15px Arial, sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText(String(piece.id), a, b + 5);
+      ctx.fillText(id, a, b + 5);
     }
     ctx.restore();
   }
 
-  function assemblyViews(doc, trial, scale) {
+  function assemblyViews(doc, trial, scale, partsByModel) {
     doc.addPage();
-    heading(doc, "Assembly views", "Piece numbers correspond to the cut list. The base supports are at the ends of the span.");
+    heading(doc, "Assembly views", partsByModel.size
+      ? "Piece numbers match the cut list. Labels such as 3.1 refer to individual parts of STL model 3."
+      : "Piece numbers correspond to the cut list. The base supports are at the ends of the span.");
     const {scene, canvas, data, frame} = buildScene(trial, 1320, 620);
-    data.spanLabel = `${printedDimensions(scale)(10)} mm build span`;
+    data.spanLabel = `${printedDimensions(scale)(M.gapSpan)} mm clear gap`;
     for (const [view, title, y] of [["top", "Top view", 61], ["side", "Side view", 168]]) {
       scene.view(view);
       scene.fitExport(trial.pieces, frame.width, frame.height);
       scene.draw(0, frame);
-      if (view === "top") labelParts(scene, trial.pieces);
+      const references = view === "top"
+        ? trial.pieces.flatMap(piece => partsByModel.get(piece.id) ?? [{id: piece.id, center: [piece.x, piece.y, piece.z]}])
+        : [...partsByModel.values()].flat();
+      if (references.length) labelParts(scene, references);
       font(doc, 10, colors.ink, "bold");
       doc.text(title, margin, y - 3);
       doc.addImage(canvas.toDataURL("image/jpeg", .93), "JPEG", margin, y, usable, usable * frame.height / frame.width);
     }
   }
 
+  function stlProjection(doc, part, axis, left, top) {
+    const width = 74;
+    const height = 10;
+    const drawn = Math.min(width / part.dimensions[0], height / part.dimensions[1]);
+    const x = left + (width - part.dimensions[0] * drawn) / 2;
+    const y = top + (height + part.dimensions[axis] * drawn) / 2;
+    doc.setFillColor("#70978b");
+    for (const face of part.profiles) {
+      const [a, b, c] = face.map(point => [x + point[0] * drawn, y - point[axis] * drawn]);
+      if (Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) < 1e-6) continue;
+      doc.triangle(...a, ...b, ...c, "F");
+    }
+  }
+
+  function stlPartViews(doc, parts, mm) {
+    for (let offset = 0; offset < parts.length; offset += 8) {
+      doc.addPage();
+      const y = heading(doc, offset ? "STL part views (continued)" : "STL part views",
+        "Match these profiles to the part numbers on the assembly views. The profiles are schematic. Check the source CAD for hole depths and detailed cuts.") + 5;
+      parts.slice(offset, offset + 8).forEach((part, index) => {
+        const left = margin + (index % 2) * 94;
+        const top = y + Math.floor(index / 2) * 55;
+        doc.setFillColor(colors.tint);
+        doc.roundedRect(left, top, 88, 50, 2, 2, "F");
+        font(doc, 11, colors.ink, "bold");
+        doc.text(`Part ${part.id}`, left + 5, top + 8);
+        font(doc, 8.5, colors.muted);
+        doc.text(`${part.dimensions.map(mm).join(" x ")} mm`, left + 83, top + 8, {align: "right"});
+        doc.text("Length x width", left + 5, top + 16);
+        stlProjection(doc, part, 1, left + 7, top + 18);
+        doc.text("Length x thickness", left + 5, top + 34);
+        stlProjection(doc, part, 2, left + 7, top + 36);
+      });
+    }
+  }
+
   async function report(trial, scale) {
-    await loadScript("./vendor/jspdf.js");
+    const pieces = trial.pieces.slice().sort((a, b) => a.id - b.id);
+    const imports = pieces.filter(piece => piece.stl);
+    await Promise.all([loadScript("./vendor/jspdf.js"), ...(imports.length ? [loadScript("./stl-parts.js")] : [])]);
+    const measured = new Map(imports.map(piece => [piece.id, window.BridgeStlParts.measure(piece)]));
+    const partsByModel = new Map();
+    for (const [id, {parts, incomplete}] of measured) {
+      if (parts.length > 1 || (parts.length && incomplete)) partsByModel.set(id, parts);
+    }
+    const stlParts = [...partsByModel.values()].flat();
     const doc = new window.jspdf.jsPDF({unit: "mm", format: "a4", compress: true, putOnlyUsedFonts: true});
     doc.setProperties({title: "Bridge Workshop - Load test report", subject: "Pine bridge simulation and build measurements"});
     const {scene, canvas, frame} = buildScene(trial, 1320, 760);
@@ -276,28 +327,42 @@
     font(doc, 15, colors.ink, "bold");
     doc.text(testHeadline(result), margin + 4, 177);
     font(doc, 9.5);
-    doc.text(`${result.total} kg applied / ${Math.round(result.total * M.gravity).toLocaleString("en-AU")} N downward`, margin + 4, 183);
+    doc.text(`${result.total} kg applied / ${(result.total * M.gravity).toLocaleString("en-AU", {maximumFractionDigits: 1})} N downward`, margin + 4, 183);
+    const importedBridge = trial.pieces.some(M.isStlBridge);
     const outcome = result.passed
-      ? `Estimated sag ${(result.sag * 1000).toFixed(1)} mm; twist ${(result.maxTwist * 180 / Math.PI).toFixed(2)} degrees.`
+      ? `Estimated sag ${(result.sag * 1000).toFixed(importedBridge ? 2 : 1)} mm / twist ${(result.maxTwist * 180 / Math.PI).toFixed(2)} degrees.`
       : result.cause;
-    doc.text(outcome, margin + 4, 190);
+    doc.text(doc.splitTextToSize(outcome, usable - 8), margin + 4, 190);
     font(doc, 10, colors.ink, "bold");
     doc.text("Classroom build dimensions", margin, 207);
     font(doc, 9.5, colors.muted);
-    const summary = `Scale 1:${scale} gives a ${mm(10)} mm gap between the supports. The following pages use this scale for the cut list and assembly. Test results and applied masses refer to the original simulated bridge; nail performance is simplified.`;
+    const summary = `At 1:${scale}, allow a ${mm(M.gapSpan)} mm clear gap and at least ${mm(M.minimumBearing)} mm of bearing at each end. The cut list and assembly use this scale. Load results refer to the simulated bridge. ${importedBridge ? "Imported bridges are modeled as connected pine." : "Nail performance is simplified."}`;
     doc.text(doc.splitTextToSize(summary, usable), margin, 213);
     font(doc, 9.5, colors.ink, "bold");
     const jointCount = trial.nails.reduce((count, joint) => count + joint.count, 0);
-    doc.text(`${trial.pieces.length} timber pieces / ${jointCount} nails across ${trial.nails.length} joints / ${result.tipped} tipped / ${result.fallen} fell`, margin, 235);
+    doc.text(`${pieces.length} workshop ${pieces.length === 1 ? "piece" : "pieces"} / ${jointCount} nails across ${trial.nails.length} joints / ${result.tipped} tipped / ${result.fallen} fell`, margin, 235);
 
-    assemblyViews(doc, trial, scale);
-    const pieces = trial.pieces.slice().sort((a, b) => a.id - b.id);
+    assemblyViews(doc, trial, scale, partsByModel);
     const byId = new Map(pieces.map(piece => [piece.id, piece]));
     const {profiles, pieceIds} = uniqueProfiles(pieces);
     tablePages(doc, "Cut list",
-      `Finished length, width and height in mm at 1:${scale}. Piece numbers match the assembly and joint lists. P references point to the cut profiles.`,
+      `Finished length, width and height in mm at 1:${scale}. Piece numbers match the assembly and joint lists. P references point to the cut profiles.${imports.length ? " STL rows give overall model size. See the STL section for individual parts." : ""}`,
       [["Piece", 56], ["Profile", 38], ["Length", 30, true], ["Width", 29, true], ["Height", 29, true]],
-      pieces.map(piece => [`#${piece.id} ${piece.name}`, pieceIds.get(piece.id) || "Rectangular", mm(piece.l), mm(piece.w), mm(piece.h)]));
+      pieces.map(piece => [`#${piece.id} ${piece.name}`, piece.stl ? "STL overall" : pieceIds.get(piece.id) || "Rectangular", mm(piece.l), mm(piece.w), mm(piece.h)]));
+    tablePages(doc, "Imported models",
+      "The report measures separately identifiable solids. If original boundaries are missing or some geometry is unresolved, export the original CAD pieces as separate STL files.",
+      [["Piece", 23], ["Source STL file", 96], ["Breakdown", 63]], imports.map(piece => {
+        const name = piece.stl.fileName.replace(/[^\x20-\x7e]/g, "?");
+        const {parts, incomplete} = measured.get(piece.id);
+        const status = incomplete ? (parts.length ? `${parts.length} found / partial mesh` : "Unresolved mesh")
+          : parts.length > 1 ? `${parts.length} parts measured` : "One connected solid";
+        return [`#${piece.id}`, name.length > 43 ? `${name.slice(0, 31)}...${name.slice(-9)}` : name, status];
+      }));
+    tablePages(doc, "STL part measurements",
+      `Dimensions and assembly centre coordinates in mm at 1:${scale}. Length, width and thickness are measured along each part's own axes. Use the part views to identify shaped pieces.`,
+      [["Part", 24], ["Length", 27, true], ["Width", 26, true], ["Thickness", 30, true], ["X centre", 25, true], ["Y centre", 25, true], ["Z centre", 25, true]],
+      stlParts.map(part => [part.id, ...part.dimensions.map(mm), ...part.center.map(mm)]));
+    stlPartViews(doc, stlParts, mm);
     tablePages(doc, "Assembly positions",
       `Piece centres in mm at 1:${scale}. The origin is midway between the supports at their top surface. X spans the gap, Y is height, and Z crosses the deck. Apply roll, turn, then tilt.`,
       [["Piece", 24], ["X (mm)", 27, true], ["Y (mm)", 27, true], ["Z (mm)", 27, true], ["Roll (deg)", 25, true], ["Turn (deg)", 26, true], ["Tilt (deg)", 26, true]],
@@ -308,9 +373,9 @@
       trial.nails.map(joint => [`#${joint.a}`, `#${joint.b}`, joint.count, ...M.jointPoint(byId.get(joint.a), byId.get(joint.b)).point.map(mm)]));
     profilePages(doc, profiles, mm, scale);
     if (trial.loads.length) tablePages(doc, "Test weights",
-      "Load positions are in metres on the original simulated bridge. X spans the gap and Z crosses the deck.",
-      [["Weight", 30], ["Mass (kg)", 40, true], ["Force (N)", 41, true], ["X (m)", 35, true], ["Z (m)", 36, true]],
-      trial.loads.map((load, index) => [index + 1, load.mass, (load.mass * M.gravity).toFixed(1), load.x, load.z]));
+      "Load positions are in millimetres on the simulated bridge. X spans the gap and Z crosses the deck.",
+      [["Weight", 30], ["Mass (kg)", 40, true], ["Force (N)", 41, true], ["X (mm)", 35, true], ["Z (mm)", 36, true]],
+      trial.loads.map((load, index) => [index + 1, load.mass, (load.mass * M.gravity).toFixed(1), M.millimetres(load.x), M.millimetres(load.z)]));
     finishPages(doc);
     return doc.output("blob");
   }

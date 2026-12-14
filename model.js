@@ -16,19 +16,29 @@
     gusset: {name: "Gusset plate", description: "Strengthen joints", shape: "triangle", l: 1.1, h: .75, w: .14, rz: 0, ry: 0, rx: 0, color: "#b97347"}
   };
   const shapes = {square: "Rectangular", tapered: "Bevelled ends", triangle: "Triangular"};
+  // Keep saved dimensions independent of the distance between the supports.
+  const millimetresPerUnit = 72;
+  const metresPerUnit = millimetresPerUnit / 1000;
+  const toMillimetres = units => units * millimetresPerUnit;
+  const fromMillimetres = mm => mm / millimetresPerUnit;
+  const gapSpan = fromMillimetres(700);
+  const halfGap = gapSpan / 2;
+  const minimumBearing = fromMillimetres(10);
+  const stlFitLength = gapSpan + 2 * minimumBearing;
+  const bearingRequirement = "The bridge needs at least 10 mm on each support.";
   const banks = [
-    {id: "west", x: -6.18, y: -.91, z: 0, l: 2.36, h: 1.82, w: 4.8, shape: "square"},
-    {id: "east", x: 6.18, y: -.91, z: 0, l: 2.36, h: 1.82, w: 4.8, shape: "square"}
+    {id: "west", x: -halfGap - 1.18, y: -.91, z: 0, l: 2.36, h: 1.82, w: 4.8, shape: "square"},
+    {id: "east", x: halfGap + 1.18, y: -.91, z: 0, l: 2.36, h: 1.82, w: 4.8, shape: "square"}
   ];
   const waterLevel = -1.64;
   const gravity = 9.80665;
   const pine = {density: 545, elasticity: 10e9, shearModulus: 670e6, bending: 17e6, tension: 7.7e6, compression: 18e6, shear: 2.6e6};
   // Representative virtual nail in pine. Real connection capacity depends on its detail.
   const nail = {stiffness: 220000, capacity: 800};
-  const sawKerf = .003;
-  const minLength = .02;
+  const sawKerf = fromMillimetres(3);
+  const minLength = fromMillimetres(5);
   const ruler = new Intl.NumberFormat("en-AU", {maximumFractionDigits: 1});
-  const millimetres = metre => ruler.format(metre * 1000);
+  const millimetres = units => ruler.format(toMillimetres(units));
 
   function basis(piece) {
     const [x, y, z] = [piece.rx, piece.ry, piece.rz].map(n => (n || 0) * Math.PI / 180);
@@ -61,7 +71,18 @@
   }
 
   function pineMass(piece) {
-    return pine.density * piece.l * piece.w * piece.h * timberFraction(piece);
+    if (isStlBridge(piece)) {
+      const geometry = stlGeometry(piece);
+      if (geometry.mass === undefined) {
+        const [lo, hi] = geometry.bounds;
+        const step = (hi - lo) / 16;
+        let volume = 0;
+        for (let i = 0; i < 16; i++) volume += step * (stlSection(piece, lo - piece.x + (i + .5) * step)?.area ?? 0);
+        geometry.mass = pine.density * volume * metresPerUnit ** 3;
+      }
+      return geometry.mass || .001;
+    }
+    return pine.density * piece.l * piece.w * piece.h * timberFraction(piece) * metresPerUnit ** 3;
   }
 
   function worldPoint(piece, local) {
@@ -81,7 +102,7 @@
   }
 
   function splitPiece(piece, distance, secondId) {
-    if (!Number.isFinite(distance) || distance < minLength || distance > piece.l - sawKerf - minLength + 1e-8) return null;
+    if (piece.stl || !Number.isFinite(distance) || distance < minLength || distance > piece.l - sawKerf - minLength + 1e-8) return null;
     const cut = distance - piece.l / 2;
     const shape = timberProfile(piece);
     return [clipProfile(shape, cut, -1), clipProfile(shape, cut + sawKerf, 1)].map((outline, index) => {
@@ -124,6 +145,174 @@
     });
     const normals = faces.map(([a, b, c]) => unit(cross(sub(vertices[b], vertices[a]), sub(vertices[c], vertices[b]))));
     return {vertices, local, faces, normals, edges, axes, center};
+  }
+
+  const visualMeshes = new WeakMap();
+
+  function stlGeometry(piece) {
+    const key = [piece.l, piece.h, piece.w, piece.x, piece.y, piece.z, piece.rx, piece.ry, piece.rz].join(",");
+    const cached = visualMeshes.get(piece);
+    if (cached?.key === key) return cached;
+    const values = window.BridgeSTL.coordinates(piece.stl);
+    const axes = basis(piece);
+    const vertices = [];
+    const local = [];
+    const bounds = [Infinity, -Infinity, Infinity, -Infinity];
+    for (let i = 0; i < values.length; i += 3) {
+      const x = values[i] * piece.l;
+      const y = values[i + 1] * piece.h;
+      const z = values[i + 2] * piece.w;
+      local.push([x, y, z]);
+      const point = [
+        piece.x + x * axes[0][0] + y * axes[1][0] + z * axes[2][0],
+        piece.y + x * axes[0][1] + y * axes[1][1] + z * axes[2][1],
+        piece.z + x * axes[0][2] + y * axes[1][2] + z * axes[2][2]
+      ];
+      vertices.push(point);
+      bounds[0] = Math.min(bounds[0], point[0]);
+      bounds[1] = Math.max(bounds[1], point[0]);
+      bounds[2] = Math.min(bounds[2], point[2]);
+      bounds[3] = Math.max(bounds[3], point[2]);
+    }
+    const geometry = {key, vertices, local, bounds};
+    visualMeshes.set(piece, geometry);
+    return geometry;
+  }
+
+  function stlSurfaceAt(piece, x, z) {
+    const {vertices, bounds} = stlGeometry(piece);
+    if (x < bounds[0] || x > bounds[1] || z < bounds[2] || z > bounds[3]) return null;
+    let highest = null;
+    for (let i = 0; i < vertices.length; i += 3) {
+      const [ax, ay, az] = vertices[i];
+      const [bx, by, bz] = vertices[i + 1];
+      const [cx, cy, cz] = vertices[i + 2];
+      const denominator = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz);
+      if (Math.abs(denominator) < 1e-12) continue;
+      const a = ((bz - cz) * (x - cx) + (cx - bx) * (z - cz)) / denominator;
+      const b = ((cz - az) * (x - cx) + (ax - cx) * (z - cz)) / denominator;
+      if (a < -1e-7 || b < -1e-7 || a + b > 1 + 1e-7) continue;
+      const y = a * ay + b * by + (1 - a - b) * cy;
+      if (highest === null || y > highest) highest = y;
+    }
+    return highest;
+  }
+
+  function isStlBridge(piece) {
+    if (!piece?.stl) return false;
+    if (piece.stlBridge) return true;
+    const [lo, hi] = stlGeometry(piece).bounds;
+    return lo < -halfGap && hi > halfGap;
+  }
+
+  function stlBearing(piece, bank) {
+    const {vertices, bounds} = stlGeometry(piece);
+    const edges = [bank.x - bank.l / 2, bank.x + bank.l / 2, -bank.w / 2, bank.w / 2];
+    if (Math.min(bounds[1], edges[1]) - Math.max(bounds[0], edges[0]) < .003 ||
+        Math.min(bounds[3], edges[3]) - Math.max(bounds[2], edges[2]) < .003) return null;
+    const planes = [[0, edges[0], 1], [0, edges[1], -1], [2, edges[2], 1], [2, edges[3], -1]];
+    let bottom = Infinity;
+    let lowX = Infinity;
+    let highX = -Infinity;
+    let overlapStart = Infinity;
+    let overlapEnd = -Infinity;
+    const levelTolerance = 1e-6;
+    for (let i = 0; i < vertices.length; i += 3) {
+      const triangle = vertices.slice(i, i + 3);
+      let clipped = triangle;
+      for (const [axis, edge, side] of planes) {
+        const next = [];
+        for (let j = 0; j < clipped.length; j++) {
+          const a = clipped[j];
+          const b = clipped[(j + 1) % clipped.length];
+          const d = side * (a[axis] - edge);
+          const e = side * (b[axis] - edge);
+          if (d >= 0) next.push(a);
+          if (d * e < 0) next.push(add(a, mul(sub(b, a), d / (d - e))));
+        }
+        clipped = next;
+        if (!clipped.length) break;
+      }
+      for (const [x, y] of clipped) {
+        overlapStart = Math.min(overlapStart, x);
+        overlapEnd = Math.max(overlapEnd, x);
+        if (y < bottom - levelTolerance) {
+          lowX = highX = x;
+        }
+        if (y <= bottom + levelTolerance) {
+          bottom = Math.min(y, bottom);
+          lowX = Math.min(x, lowX);
+          highX = Math.max(x, highX);
+        }
+      }
+    }
+    return Number.isFinite(bottom) ? {bottom, x: (lowX + highX) / 2, overlap: overlapEnd - overlapStart} : null;
+  }
+
+  function fitStlBridge(piece) {
+    const turn = piece.w > piece.l;
+    const scale = stlFitLength / (turn ? piece.w : piece.l);
+    const fitted = {...piece, stlBridge: true, l: piece.l * scale, h: piece.h * scale, w: piece.w * scale,
+      x: 0, y: 0, z: 0, rx: 0, ry: turn ? 90 : 0, rz: 0};
+    // Use the underside over each bank, even if part of an arch hangs below its ends.
+    for (let step = 0; step < 3; step++) {
+      const [west, east] = banks.map(bank => stlBearing(fitted, bank));
+      if (!west || !east || Math.abs(west.bottom - east.bottom) < .006 || east.x - west.x < 1) break;
+      fitted.rz = clamp(fitted.rz - Math.atan2(east.bottom - west.bottom, east.x - west.x) * 180 / Math.PI, -20, 20);
+    }
+    const [lo, hi] = stlGeometry(fitted).bounds;
+    const fitScale = Math.max(1, stlFitLength / (hi - lo));
+    fitted.l *= fitScale;
+    fitted.w *= fitScale;
+    fitted.h *= fitScale;
+    fitted.x = -(lo + hi) * fitScale / 2;
+    const bearingLevels = banks.map(bank => stlBearing(fitted, bank)?.bottom).filter(Number.isFinite);
+    fitted.y = bearingLevels.length ? -Math.min(...bearingLevels) : -Math.min(...stlGeometry(fitted).vertices.map(v => v[1]));
+    return fitted;
+  }
+
+  function stlSection(piece, station) {
+    const {vertices} = stlGeometry(piece);
+    const x = piece.x + station;
+    let area2 = 0;
+    let firstY = 0;
+    let secondY = 0;
+    let low = Infinity;
+    let high = -Infinity;
+    let near = Infinity;
+    let far = -Infinity;
+    for (let i = 0; i < vertices.length; i += 3) {
+      const [a, b, c] = [vertices[i], vertices[i + 1], vertices[i + 2]];
+      if ((a[0] <= x && b[0] <= x && c[0] <= x) || (a[0] > x && b[0] > x && c[0] > x)) continue;
+      const points = [];
+      for (const [p, q] of [[a, b], [b, c], [c, a]]) {
+        if ((p[0] <= x) === (q[0] <= x)) continue;
+        const t = (x - p[0]) / (q[0] - p[0]);
+        points.push([p[1] - piece.y + (q[1] - p[1]) * t, p[2] - piece.z + (q[2] - p[2]) * t]);
+      }
+      if (points.length !== 2) continue;
+      const n = cross(sub(b, a), sub(c, a));
+      let [[y1, z1], [y2, z2]] = points;
+      if (-n[2] * (y2 - y1) + n[1] * (z2 - z1) < 0) [y1, z1, y2, z2] = [y2, z2, y1, z1];
+      low = Math.min(low, y1, y2);
+      high = Math.max(high, y1, y2);
+      near = Math.min(near, z1, z2);
+      far = Math.max(far, z1, z2);
+      const term = y1 * z2 - z1 * y2;
+      area2 += term;
+      firstY += (y1 + y2) * term;
+      secondY += (y1 * y1 + y1 * y2 + y2 * y2) * term;
+    }
+    if (!(high > low && far > near)) return null;
+    const boxArea = (high - low) * (far - near);
+    const area = Math.abs(area2 / 2);
+    const center = firstY / (3 * area2);
+    const inertia = Math.sign(area2) * secondY / 12 - area * center ** 2;
+    if (area > boxArea * .0001 && area <= boxArea * 1.02 && center >= low && center <= high && inertia > 0) {
+      return {area, inertia, size: 2 * Math.max(center - low, high - center)};
+    }
+    // Open or inconsistently wound meshes still get a conservative section estimate.
+    return {area: boxArea * .12, inertia: boxArea * (high - low) ** 2 * .01, size: high - low};
   }
 
   function separatingAxes(a, b) {
@@ -219,9 +408,12 @@
     function addSupports(group, obstacles, offset) {
       for (const body of group.members) {
         for (const obstacle of obstacles) {
-          const verticalOffset = verticalContact(body, obstacle);
+          const onBank = banks.includes(obstacle.piece);
+          const imported = onBank && isStlBridge(body.piece);
+          const bearing = imported ? stlBearing(body.piece, obstacle.piece) : null;
+          const verticalOffset = imported ? bearing ? -bearing.bottom : -Infinity : verticalContact(body, obstacle);
           const contact = verticalOffset + offset;
-          if (verticalOffset <= .065 && contact >= group.water) {
+          if (Number.isFinite(contact) && verticalOffset <= .065 && (contact >= group.water || imported)) {
             const landing = contact > -.004 ? 0 : contact;
             group.offset = Math.max(group.offset, landing);
             group.contacts.push({body, obstacle, landing, y: obstacle.y[1] + offset});
@@ -354,22 +546,29 @@
       for (const {piece} of group.members) poses[piece.id] = {drop: group.sink, lost: true};
     }
 
-    const total = loads.reduce((sum, load) => sum + load.mass, 0);
+    const total = Math.round(loads.reduce((sum, load) => sum + load.mass, 0) * 100) / 100;
     const stableLoads = loads.filter(load => load.target && !poses[load.target.piece.id].lost);
     const contacts = new Map(stable.map(piece => [piece.id, supportContacts(piece)]));
     const connections = nails.filter(j => contacts.has(j.a) && contacts.has(j.b));
     const components = connectedComponents(stable, connections, contacts);
     const spans = [...components.values()].some(component => component.banks.size === 2);
+    const imported = state.pieces.some(isStlBridge);
     const result = stableLoads.length || spans
       ? analyze({pieces: stable, nails: connections, loads: stableLoads})
-      : {passed: spans, movement: {}, peak: 0, sag: 0, limit: null, cause: "No connected timber spans both supports."};
+      : {passed: spans, movement: {}, peak: 0, sag: 0, limit: null, cause: imported
+        ? `${bearingRequirement} In Build, select the STL and choose Fit across supports.`
+        : `No connected timber spans both supports. ${bearingRequirement}`};
     const lostLoad = loads.find(load => !load.target || poses[load.target.piece.id].lost);
     if (lostLoad) {
       result.passed = false;
       result.critical = lostLoad.target?.piece.id;
       result.cause = poses[result.critical]?.angle
-        ? "A loaded piece tipped past its support."
-        : "A weight fell when its support gave way.";
+        ? lostLoad.target?.piece.stl
+          ? "The imported bridge tipped. Check that both ends rest on the supports and try centring the weights."
+          : "A loaded piece tipped past its support."
+        : lostLoad.target?.piece.stl
+          ? `The imported bridge could not support the weight. ${bearingRequirement}`
+          : "A weight fell when its support gave way.";
       result.limit = null;
     }
     const {twist, maxTwist} = bridgeTwist(stable, stableLoads, connections, contacts, components);
@@ -395,16 +594,18 @@
       const centerZ = bearings.reduce((sum, piece) => sum + piece.z, 0) / bearings.length;
       const reinforcement = nails.reduce((sum, joint) => sum + (ids.has(joint.a) ? joint.count : 0), 0);
       const torsion = members.reduce((sum, p) => {
+        if (isStlBridge(p)) return sum + (stlSection(p, 0)?.inertia ?? 0) * .5;
         const a = Math.max(p.w, p.h);
         const b = Math.min(p.w, p.h);
         const j = a * b ** 3 * (1 / 3 - .21 * (b / a) * (1 - (b / a) ** 4 / 12));
-        return sum + j * timberFraction(p) * basis(p)[0][0] ** 2 * Math.min(1, p.l / 10);
+        return sum + j * timberFraction(p) * basis(p)[0][0] ** 2 * Math.min(1, p.l / gapSpan);
       }, 0);
-      const stiffness = Math.max(850, pine.shearModulus * torsion / 10 + 45 * reinforcement);
-      const moments = groupLoads.map(load => ({x: load.x, value: load.mass * gravity * (load.z - centerZ) / stiffness}));
+      const stiffness = Math.max(850 * metresPerUnit ** 3,
+        pine.shearModulus * torsion * metresPerUnit ** 3 / gapSpan + 45 * reinforcement * metresPerUnit ** 2);
+      const moments = groupLoads.map(load => ({x: load.x, value: load.mass * gravity * (load.z - centerZ) * metresPerUnit / stiffness}));
       const profile = {centerZ, moments};
       for (const piece of members) twist[piece.id] = profile;
-      for (let x = -5; x <= 5; x += .25) maxTwist = Math.max(maxTwist, Math.abs(twistAngle(profile, x)));
+      for (let x = -halfGap; x <= halfGap; x += gapSpan / 40) maxTwist = Math.max(maxTwist, Math.abs(twistAngle(profile, x)));
     }
     return {twist, maxTwist};
   }
@@ -412,7 +613,7 @@
   function twistAngle(profile, x) {
     if (!profile) return 0;
     const effect = profile.moments.reduce((sum, load) => sum + load.value * Math.max(0, 1 - Math.abs(x - load.x) / 8), 0);
-    const envelope = Math.max(0, 1 - (x / 5) ** 2);
+    const envelope = Math.max(0, 1 - (x / halfGap) ** 2);
     return clamp(effect * envelope, -.34, .34);
   }
 
@@ -432,6 +633,7 @@
   }
 
   function surfaceAt(piece, x, z) {
+    if (piece.stl) return stlSurfaceAt(piece, x, z);
     const {vertices, faces, normals} = mesh(piece);
     let highest = null;
     faces.forEach((face, index) => {
@@ -453,7 +655,14 @@
   function topAt(pieces, x, z) {
     let result = null;
     for (const piece of pieces) {
-      const y = surfaceAt(piece, x, z);
+      let y = surfaceAt(piece, x, z);
+      if (y === null && isStlBridge(piece)) {
+        // A weight's base can overlap a slat even when its centre is in the gap.
+        for (const [dx, dz] of [[.16, 0], [-.16, 0], [0, .16], [0, -.16]]) {
+          const surface = surfaceAt(piece, x + dx, z + dz);
+          if (surface !== null && (y === null || surface > y)) y = surface;
+        }
+      }
       if (y !== null && (!result || result.y < y)) result = {y, piece};
     }
     return result;
@@ -471,16 +680,17 @@
     function nail(a, b, count = 8) {
       if (touching(a, b)) nails.push({a: a.id, b: b.id, count});
     }
-    const runners = [-1.10, 1.10].map(z => piece("beam", {x: 0, y: .14, z, l: 11.6, h: .36, w: .31}));
+    const exampleLengthScale = stlFitLength / 11.6;
+    const runners = [-1.10, 1.10].map(z => piece("beam", {x: 0, y: .14, z, l: stlFitLength, h: .36, w: .31}));
     for (let i = 0; i < 18; i++) {
-      const board = piece("deck", {x: (i - 8.5) * .63, y: .35, z: 0, w: .63, h: .10, l: 3.05});
+      const board = piece("deck", {x: (i - 8.5) * .63 * exampleLengthScale, y: .35, z: 0, w: .63 * exampleLengthScale, h: .10, l: 3.05});
       runners.forEach(runner => nail(runner, board, 4));
     }
     for (const runner of runners) {
-      const x = [-5.68, -2.82, 0, 2.82, 5.68];
+      const x = [-5.68, -2.82, 0, 2.82, 5.68].map(value => value * exampleLengthScale);
       const y = [.27, 1.94, .27, 1.94, .27];
       const z = runner.z;
-      const top = piece("beam", {x: 0, y: 1.94, z, l: 5.84, h: .26, w: .25});
+      const top = piece("beam", {x: 0, y: 1.94, z, l: 5.84 * exampleLengthScale, h: .26, w: .25});
       const braces = x.slice(1).map((end, i) => {
         const dx = end - x[i];
         const dy = y[i + 1] - y[i];
@@ -523,11 +733,19 @@
   }
 
   function supportContacts(piece) {
+    if (isStlBridge(piece)) return banks.flatMap(bank => {
+      const hit = stlBearing(piece, bank);
+      return hit && hit.overlap >= minimumBearing - 1e-7 && Math.abs(hit.bottom) <= .065 ? [{bank: bank.id, s: hit.x - piece.x}] : [];
+    });
     const {vertices, axes, center} = mesh(piece);
+    const [left, right] = extent(vertices, [1, 0, 0]);
     return banks.flatMap(bank => {
       // Supports react at their top. A beam below the support cannot hang from its side.
       if (Math.max(...vertices.map(v => v[1])) < -.02 || !touching(piece, bank, .065)) return [];
-      const target = [Math.sign(bank.x) * 5.18, 0, clamp(piece.z, -2.28, 2.28)];
+      const start = Math.max(left, bank.x - bank.l / 2);
+      const end = Math.min(right, bank.x + bank.l / 2);
+      if (end - start < minimumBearing - 1e-7) return [];
+      const target = [(start + end) / 2, 0, clamp(piece.z, -2.28, 2.28)];
       const s = clamp(dot(sub(target, center), axes[0]), -piece.l / 2, piece.l / 2);
       return [{bank: bank.id, s}];
     });
@@ -588,30 +806,52 @@
     const total = state.loads.reduce((sum, load) => sum + load.mass, 0);
     const unsupported = loadNodes.find(load => !load.target || components.get(load.target.piece.id).banks.size !== 2);
     if (unsupported) {
-      return {passed: false, cause: unsupported.target ? "A loaded piece has no nailed path to both supports." : "A weight is hanging over an empty part of the span.",
+      const cause = unsupported.target?.piece.stl
+        ? `${bearingRequirement} In Build, select the STL and choose Fit across supports.`
+        : unsupported.target ? `A loaded piece has no nailed path to both supports. ${bearingRequirement}` : "A weight is hanging over an empty part of the span.";
+      return {passed: false, cause,
         total, limit: 0, peak: 0, sag: 0, movement: {}, critical: unsupported.target?.piece.id};
     }
 
     const participating = state.pieces.filter(p => components.get(p.id).banks.size === 2);
-    const points = new Map(participating.map(p => [p.id, [-p.l / 2, p.l / 2]]));
+    const worldSpans = {};
+    const points = new Map(participating.map(p => {
+      if (!isStlBridge(p)) return [p.id, [-p.l / 2, p.l / 2]];
+      const [lo, hi] = stlGeometry(p).bounds;
+      const span = {start: lo - p.x, end: hi - p.x, length: hi - lo};
+      worldSpans[p.id] = span;
+      return [p.id, Array.from({length: 17}, (_, i) => span.start + span.length * i / 16)];
+    }));
     const marks = joints.filter(j => points.has(j.a)).map(j => ({...j, ...jointPoint(byId.get(j.a), byId.get(j.b))}));
-    marks.forEach(j => { points.get(j.a).push(j.sa); points.get(j.b).push(j.sb); });
+    marks.forEach(j => {
+      for (const end of ["a", "b"]) {
+        const id = j[end];
+        const span = worldSpans[id];
+        if (span) j["s" + end] = clamp(j.point[0] - byId.get(id).x, span.start, span.end);
+        points.get(id).push(j["s" + end]);
+      }
+    });
     participating.forEach(p => contacts.get(p.id).forEach(c => points.get(p.id).push(c.s)));
     loadNodes.forEach(load => {
       const p = load.target.piece;
-      load.s = clamp(dot(sub([load.x, load.target.y, load.z], [p.x, p.y, p.z]), basis(p)[0]), -p.l / 2, p.l / 2);
+      const span = worldSpans[p.id];
+      load.s = span ? clamp(load.x - p.x, span.start, span.end)
+        : clamp(dot(sub([load.x, load.target.y, load.z], [p.x, p.y, p.z]), basis(p)[0]), -p.l / 2, p.l / 2);
       points.get(p.id).push(load.s);
     });
     const nodes = new Map();
     const edges = [];
     const fixed = [];
     let count = 0;
-    const nodeAt = (id, s) => nodes.get(id).find(node => Math.abs(node.s - s) < .0181).index;
+    let gap;
+    const nodeAt = (id, s) => nodes.get(id).reduce((closest, node) => Math.abs(node.s - s) < Math.abs(closest.s - s) ? node : closest).index;
     participating.forEach(p => {
       const positions = points.get(p.id).sort((a, b) => a - b);
+      const span = worldSpans[p.id];
       // Merge nearby marks while always retaining a representative node.
       const merged = [positions[0]];
-      for (const s of positions) if (s - merged.at(-1) >= .018) merged.push(s);
+      const minSpacing = Math.min(.018, (span?.length ?? p.l) / 4);
+      for (const s of positions) if (s - merged.at(-1) >= minSpacing) merged.push(s);
       const members = merged.map(s => {
         const node = {s, index: count};
         count += 3;
@@ -625,13 +865,26 @@
       const wInertia = p.h * p.w ** 3 / 12 * proportion;
       const projection = vertical[1] ** 2 + lateral[1] ** 2;
       const inertia = projection > 1e-6 ? (hInertia * vertical[1] ** 2 + wInertia * lateral[1] ** 2) / projection : Math.min(hInertia, wInertia);
+      const size = Math.max(.002, Math.abs(vertical[1]) * p.h + Math.abs(lateral[1]) * p.w);
       for (let i = 1; i < members.length; i++) {
         const a = members[i - 1];
         const b = members[i];
         const distance = b.s - a.s;
-        edges.push({a: a.index, b: b.index, axis, id: p.id, axial: pine.elasticity * area / distance,
-          flex: pine.elasticity * 12 * inertia / (p.l ** 2 * distance), area, inertia, size: Math.max(.002, Math.abs(vertical[1]) * p.h + Math.abs(lateral[1]) * p.w), span: p.l,
-          arm: Math.max(.15, Math.min((a.s + b.s) / 2 + p.l / 2, p.l / 2 - (a.s + b.s) / 2))});
+        const middle = (a.s + b.s) / 2;
+        const section = span ? stlSection(p, middle) : {area, inertia, size};
+        if (!section && Math.abs(middle + p.x) < halfGap) gap = p.id;
+        const properties = section || {area: 1e-7, inertia: 1e-11, size: .002};
+        const spanLength = span?.length ?? p.l;
+        const start = span?.start ?? -p.l / 2;
+        const end = span?.end ?? p.l / 2;
+        edges.push({a: a.index, b: b.index, axis: span ? [1, 0, 0] : axis, id: p.id,
+          // The solver uses workplane displacement and physical force in newtons.
+          axial: pine.elasticity * properties.area * metresPerUnit ** 2 / distance,
+          flex: pine.elasticity * 12 * properties.inertia * metresPerUnit ** 2 / (spanLength ** 2 * distance),
+          area: properties.area * metresPerUnit ** 2, inertia: properties.inertia * metresPerUnit ** 4,
+          size: properties.size * metresPerUnit, span: spanLength * metresPerUnit,
+          arm: Math.max(.15, Math.min(middle - start, end - middle)) * metresPerUnit,
+          selfWeight: span ? (section?.area ?? 0) * distance * pine.density * metresPerUnit ** 3 * gravity : 0});
       }
       contacts.get(p.id).forEach(c => {
         const index = nodeAt(p.id, c.s);
@@ -639,11 +892,17 @@
       });
     });
     marks.forEach(j => {
-      const stiffness = nail.stiffness * j.count;
+      const stiffness = nail.stiffness * j.count * metresPerUnit;
       edges.push({a: nodeAt(j.a, j.sa), b: nodeAt(j.b, j.sb), axial: stiffness, flex: stiffness, axis: [1, 0, 0], joint: j});
     });
     const force = new Float64Array(count);
+    for (const edge of edges) {
+      if (!edge.selfWeight) continue;
+      force[edge.a + 1] -= edge.selfWeight / 2;
+      force[edge.b + 1] -= edge.selfWeight / 2;
+    }
     participating.forEach(p => {
+      if (worldSpans[p.id]) return;
       const samples = nodes.get(p.id);
       const loadPerMetre = pineMass(p) * gravity / p.l;
       for (let i = 1; i < samples.length; i++) {
@@ -674,10 +933,17 @@
       peak = score;
       critical = edge.id ?? edge.joint.a;
       failedJoint = edge.joint;
-      cause = edge.joint ? "A nailed joint gives way." : `A ${byId.get(edge.id).name.toLowerCase()} is overstressed.`;
+      cause = edge.joint ? "A nailed joint gives way." : worldSpans[edge.id]
+        ? "The imported bridge is overstressed."
+        : `A ${byId.get(edge.id).name.toLowerCase()} is overstressed.`;
     }
-    return {passed: peak <= 1, total, peak, movement, critical, failedJoint, cause, sag};
+    if (gap !== undefined) {
+      peak = Math.max(peak, 1.01);
+      cause = "The imported bridge has a gap in its shape between the supports.";
+      critical = gap;
+    }
+    return {passed: peak <= 1, total, peak, movement, worldSpans, critical, failedJoint, cause, sag: sag * metresPerUnit};
   }
 
-  window.BridgeModel = {add, sub, mul, dot, cross, length, unit, clamp, presets, shapes, banks, waterLevel, gravity, pine, pineMass, millimetres, sawKerf, minLength, splitPiece, cutSection, timberProfile, worldPoint, basis, mesh, touching, bottom, twistAngle, jointPoint, topAt, surfaceAt, example, blank, simulate};
+  window.BridgeModel = {add, sub, mul, dot, cross, length, unit, clamp, presets, shapes, banks, waterLevel, gravity, pine, pineMass, metresPerUnit, toMillimetres, fromMillimetres, millimetres, gapSpan, minimumBearing, sawKerf, minLength, splitPiece, cutSection, timberProfile, worldPoint, basis, mesh, stlGeometry, isStlBridge, fitStlBridge, stlFitLength, touching, bottom, twistAngle, jointPoint, topAt, surfaceAt, example, blank, simulate};
 })();

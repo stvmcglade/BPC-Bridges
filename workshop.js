@@ -2,10 +2,12 @@
   "use strict";
 
   const M = window.BridgeModel;
+  const STL = window.BridgeSTL;
   const {Scene, thumbnail} = window.BridgeScene;
   const $ = selector => document.querySelector(selector);
   const $$ = selector => [...document.querySelectorAll(selector)];
   const icons = {
+    model: '<path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3zM4 7.5l8 4.5 8-4.5M12 12v9"/>',
     help: '<circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 0 1 5.9.4c0 2-3 2.4-3 4.1m0 3.5h.01"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
     minus: '<path d="M5 12h14"/>',
@@ -48,6 +50,9 @@
     x: [-10, 10], y: [-.1, 6], z: [-5, 5],
     rz: [-180, 180], ry: [-180, 180], rx: [-180, 180]
   };
+  const dimensions = ["l", "w", "h"];
+  const gapLabel = `${M.millimetres(M.gapSpan)} mm`;
+  const fittedMessage = `STL bridge fitted to the ${gapLabel} gap. Open Load test to place weights.`;
   const maxPieces = 75;
   const maxLoads = 40;
   const history = [];
@@ -57,12 +62,13 @@
   let tool = "select";
   let anchor = null;
   let selectedLoad = null;
+  let testTarget = null;
   let weight = 5;
   let loadX = 0;
   let loadZ = 0;
   let result = null;
   let testedAt = null;
-  let reportScale = 20;
+  let reportScale = 1;
   let exportBusy = false;
   let exportMessage = "";
   const preparedFiles = {};
@@ -73,18 +79,30 @@
   let listOpen = false;
   let copiedPiece = null;
   let cutDistance = null;
-  let snap = .05;
+  let snap = M.fromMillimetres(5);
   let rotationAxis = "ry";
-  const weightLimits = [1, 2500];
+  let pendingStl = null;
+  let stlRead = 0;
+  const weightLimits = [.01, 2500];
 
-  const scene = new Scene(canvas, () => ({
-    pieces: state.pieces.filter(piece => piece.id !== (dragging?.far ? dragging.moving?.id : null)),
-    nails: state.nails,
-    loads: mode === "test" ? state.loads.filter(load => load.id !== (dragging?.far ? dragging.movingLoad?.id : null)) : [],
-    selected: mode === "build" ? state.selected : null, pin: anchor, selectedLoad, result,
-    held: dragging?.preview, cutDistance: tool === "saw" ? cutDistance : null,
-    showHandles: mode === "build" && (tool === "select" || tool === "rotate"), rotating: tool === "rotate"
-  }));
+  const scene = new Scene(canvas, () => {
+    const scope = mode === "test" ? testScope() : {...state, loads: []};
+    return {
+      pieces: scope.pieces.filter(piece => piece.id !== (dragging?.far ? dragging.moving?.id : null)),
+      nails: scope.nails,
+      loads: scope.loads.filter(load => load.id !== (dragging?.far ? dragging.movingLoad?.id : null)),
+      selected: mode === "build" ? state.selected : null, pin: anchor, selectedLoad, result,
+      held: dragging?.preview, cutDistance: tool === "saw" ? cutDistance : null,
+      showHandles: mode === "build" && (tool === "select" || tool === "rotate"), rotating: tool === "rotate"
+    };
+  });
+
+  function testScope() {
+    const model = state.pieces.find(piece => piece.id === testTarget && M.isStlBridge(piece));
+    const loads = state.loads.filter(load => (load.testTarget ?? null) === (model?.id ?? null) ||
+      (model && state.pieces.length === 1 && load.testTarget == null));
+    return model ? {pieces: [model], nails: [], loads} : {pieces: state.pieces, nails: state.nails, loads};
+  }
 
   function restore() {
     try {
@@ -160,6 +178,11 @@
 
   function setMode(next) {
     mode = next;
+    if (next === "test") {
+      const piece = state.pieces.find(piece => piece.id === state.selected);
+      if (M.isStlBridge(piece)) testTarget = piece.id;
+      else if (piece || !state.pieces.some(piece => piece.id === testTarget && M.isStlBridge(piece))) testTarget = null;
+    }
     tool = next === "test" ? "weight" : "select";
     anchor = null;
     selectedLoad = null;
@@ -206,8 +229,9 @@
     $("#undo").disabled = !history.length;
     $("#redo").disabled = !future.length;
     $$("[data-weight]").forEach(button => button.setAttribute("aria-pressed", testing && tool === "weight" && +button.dataset.weight === weight));
-    const pairCount = state.nails.reduce((sum, j) => sum + j.count, 0);
-    $("#counts").textContent = `${state.pieces.length} ${state.pieces.length === 1 ? "piece" : "pieces"} · ${pairCount} ${pairCount === 1 ? "nail" : "nails"}`;
+    const {pieces, nails} = testing ? testScope() : state;
+    const pairCount = nails.reduce((sum, j) => sum + j.count, 0);
+    $("#counts").textContent = `${pieces.length} ${pieces.length === 1 ? "piece" : "pieces"} · ${pairCount} ${pairCount === 1 ? "nail" : "nails"}`;
     const hint = tool === "nail"
       ? anchor ? "Click a touching piece to add a nail" : "Click the first piece to nail"
       : tool === "weight" ? "Drag weights onto the deck or click to place"
@@ -225,8 +249,73 @@
     scene.request();
   }
 
-  function numberField(key, title, value, unit = "m", limits = fieldLimits[key], step = .001) {
-    return `<label><span class="field-label">${title}</span><span class="number-wrap"><input type="number" data-field="${key}" value="${Number(value.toFixed(4))}" min="${limits[0]}" max="${limits[1]}" step="${step}"><span aria-hidden="true">${unit}</span></span></label>`;
+  function fieldDisplay(value, unit = "mm") {
+    return Number((unit === "mm" ? M.toMillimetres(value) : value).toFixed(4));
+  }
+
+  function numberField(key, title, value, unit = "mm", limits = fieldLimits[key], step = .1) {
+    return `<label><span class="field-label">${title}</span><span class="number-wrap"><input type="number" data-field="${key}" data-unit="${unit}" value="${fieldDisplay(value, unit)}" min="${fieldDisplay(limits[0], unit)}" max="${fieldDisplay(limits[1], unit)}" step="${step}"><span aria-hidden="true">${unit}</span></span></label>`;
+  }
+
+  function fieldValue(field) {
+    return field.dataset.unit === "mm" ? M.fromMillimetres(field.valueAsNumber) : field.valueAsNumber;
+  }
+
+  function dimensionLimits(piece, key) {
+    if (piece.stlBridge && dimensions.includes(key)) return [.002, 15];
+    return piece.stl && dimensions.includes(key) ? [.002, fieldLimits[key][1]] : fieldLimits[key];
+  }
+
+  function importedTriangles() {
+    return state.pieces.reduce((sum, piece) => sum + (piece.stl?.count ?? 0), 0);
+  }
+
+  function escapeHtml(value) {
+    const entities = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"};
+    return value.replace(/[&<>"']/g, char => entities[char]);
+  }
+
+  function selectedMass(piece) {
+    const unit = M.isStlBridge(piece) ? " estimated pine" : piece.stl ? " box estimate" : " pine";
+    return `#${piece.id} · ${M.pineMass(piece).toFixed(2)} kg${unit}`;
+  }
+
+  function stlStatus(message, error = false) {
+    const status = $("#stl-status");
+    status.textContent = message;
+    status.dataset.error = String(error);
+    $("#stl-add").disabled = true;
+  }
+
+  function stlPlacement() {
+    const complete = $("#stl-as-bridge").checked;
+    $("#stl-scale").disabled = complete;
+    $("#stl-add").textContent = complete ? "Add bridge" : "Add part";
+    if (!pendingStl) return null;
+    const metres = STL.dimensions(pendingStl.asset, $("#stl-units").value, $("#stl-up").value);
+    const sizes = Object.fromEntries(dimensions.map(key => [key, metres[key] / M.metresPerUnit]));
+    const scale = complete ? 100 * M.stlFitLength / Math.max(sizes.l, sizes.w) : $("#stl-scale").valueAsNumber;
+    if (!complete && (!Number.isFinite(scale) || scale < .01 || scale > 10000)) {
+      stlStatus("Enter a scale from 0.01% to 10,000%.", true);
+      return null;
+    }
+    const finalSizes = Object.fromEntries(dimensions.map(key => [key, sizes[key] * scale / 100]));
+    const invalid = dimensions.some(key => {
+      const [min, max] = dimensionLimits({stl: true, stlBridge: complete}, key);
+      return !Number.isFinite(finalSizes[key]) || finalSizes[key] < min - 1e-9 || finalSizes[key] > max + 1e-9;
+    });
+    const summary = `Length ${M.millimetres(finalSizes.l)} mm · Width ${M.millimetres(finalSizes.w)} mm · Height ${M.millimetres(finalSizes.h)} mm`;
+    if (invalid) {
+      stlStatus(complete ? "This model’s proportions exceed the workspace limits. Check the up axis." : `${summary}. Change the units or scale to fit the workspace.`, true);
+      return null;
+    }
+    if (state.pieces.length >= maxPieces || importedTriangles() + pendingStl.asset.count > STL.maxSceneFaces) {
+      stlStatus("This design is at its limit for pieces or STL triangles. Remove a part before importing another.", true);
+      return null;
+    }
+    stlStatus(complete ? `${summary}. Target length across the gap is ${M.millimetres(M.stlFitLength)} mm, including 10 mm on each support.` : summary);
+    $("#stl-add").disabled = false;
+    return complete ? sizes : finalSizes;
   }
 
   function openMeasurements() {
@@ -243,7 +332,7 @@
 
   function markCut(piece, point) {
     state.selected = piece?.id ?? null;
-    if (!piece) {
+    if (!piece || piece.stl) {
       cutDistance = null;
     } else {
       const bounds = sawLimits(piece);
@@ -256,7 +345,7 @@
 
   function sawPiece() {
     const piece = state.pieces.find(p => p.id === state.selected);
-    if (!piece || cutDistance === null || state.pieces.length >= maxPieces) {
+    if (!piece || piece.stl || cutDistance === null || state.pieces.length >= maxPieces) {
       if (state.pieces.length >= maxPieces) announce(`This design already has ${maxPieces} pieces.`);
       return;
     }
@@ -296,8 +385,9 @@
       ${paste}
     </div>${measurements}${selectList}`;
     const cut = tool === "saw" ? `<div class="cut-controls">
-        ${cutDistance === null ? '<p class="simulation-note">This piece is too short for another crosscut.</p>'
-          : `${numberField("cut", "Length from marked end", cutDistance, "m", sawLimits(p))}
+        ${p.stl ? '<p class="simulation-note">Resize the imported model with its dimensions below.</p>'
+          : cutDistance === null ? '<p class="simulation-note">This piece is too short for another crosscut.</p>'
+          : `${numberField("cut", "Length from marked end", cutDistance, "mm", sawLimits(p))}
           <p class="simulation-note">The saw removes 3 mm between the two pieces.</p>
           <button type="button" class="button primary" data-action="saw">${icon("saw")} Cut piece</button>`}
       </div>` : "";
@@ -317,16 +407,21 @@
       return `<li><span>${pieceName(other)} · ${j.count}</span><button data-joint="${other.id}" type="button" aria-label="Remove one nail from joint with ${pieceName(other)}" title="Remove one nail">${icon("minus")}</button></li>`;
     }).join("");
     return `
-      <div class="selected-item"><span class="material-art"><canvas width="94" height="82" data-art="${p.kind}" aria-hidden="true"></canvas></span><span><strong>${p.name}</strong><small id="selected-mass">#${p.id} · ${M.pineMass(p).toFixed(2)} kg pine</small></span></div>
+      <div class="selected-item${p.stl ? " stl-detail" : ""}">${p.stl
+        ? `<span class="material-art stl-art">${icon("model")}</span><span><strong>${escapeHtml(p.stl.fileName)}</strong><small id="selected-mass">${selectedMass(p)}</small></span>`
+        : `<span class="material-art"><canvas width="94" height="82" data-art="${p.kind}" aria-hidden="true"></canvas></span><span><strong>${p.name}</strong><small id="selected-mass">${selectedMass(p)}</small></span>`}</div>
       ${cut}
       ${rotate}
-      <label><span class="field-label">Shape</span><select data-field="shape">${p.shape === "cut" ? '<option value="cut" selected>Cut profile</option>' : ""}${Object.entries(M.shapes).map(([id, name]) => `<option value="${id}" ${p.shape === id ? "selected" : ""}>${name}</option>`).join("")}</select></label>
+      ${p.stl ? "" : `<label><span class="field-label">Shape</span><select data-field="shape">${p.shape === "cut" ? '<option value="cut" selected>Cut profile</option>' : ""}${Object.entries(M.shapes).map(([id, name]) => `<option value="${id}" ${p.shape === id ? "selected" : ""}>${name}</option>`).join("")}</select></label>`}
       <span class="field-heading">DIMENSIONS</span>
       <div class="field-row">
-        ${numberField("l", "Length", p.l)}
-        ${numberField("w", "Width", p.w)}
-        ${numberField("h", "Height", p.h)}
+        ${numberField("l", "Length", p.l, "mm", dimensionLimits(p, "l"))}
+        ${numberField("w", "Width", p.w, "mm", dimensionLimits(p, "w"))}
+        ${numberField("h", "Height", p.h, "mm", dimensionLimits(p, "h"))}
       </div>
+      ${p.stl ? `<label class="stl-lock"><input type="checkbox" data-field="lock-size" ${p.lockSize !== false ? "checked" : ""}> Keep proportions</label>
+        <button class="text-button" type="button" data-action="fit-stl">${icon("ruler")} Fit across supports</button>
+        <p class="simulation-note">Fits a complete bridge to the ${gapLabel} gap with 10 mm of bearing on each end.</p>` : ""}
       <span class="field-heading">POSITION</span>
       <div class="field-row">
         ${numberField("x", "X", p.x)}
@@ -340,7 +435,7 @@
         ${numberField("rx", "Roll", p.rx, "°", fieldLimits.rx, 1)}
       </div>
       <div class="inspector-actions">
-        <button type="button" class="button outline" data-action="mark-cut">${icon("saw")} Saw</button>
+        ${p.stl ? "" : `<button type="button" class="button outline" data-action="mark-cut">${icon("saw")} Saw</button>`}
         <button type="button" class="button outline" data-action="copy">${icon("copy")} Copy</button>
         ${paste}
       </div>
@@ -355,28 +450,36 @@
   }
 
   function testInspector() {
-    const total = state.loads.reduce((sum, load) => sum + load.mass, 0);
-    const current = state.loads.find(load => load.id === selectedLoad);
+    const {pieces, loads} = testScope();
+    const importedBridges = state.pieces.filter(M.isStlBridge);
+    const isolated = pieces.length === 1 && pieces[0].id === testTarget;
+    const total = Math.round(loads.reduce((sum, load) => sum + load.mass, 0) * 100) / 100;
+    const current = loads.find(load => load.id === selectedLoad);
     const resultPanel = result
       ? `<div class="test-result ${result.passed ? "" : "fail"}" role="status">
           <strong>${result.total ? (result.passed ? `Held ${result.total} kg` : `Failed at ${result.total} kg`) : (result.passed ? "Held under its own weight" : "Failed under its own weight")}</strong>
-          ${!result.passed ? `<p>${result.cause}</p>` : result.sag > 0 ? `<p>Estimated sag ${(result.sag * 1000).toFixed(1)} mm.</p>` : ""}
+          ${!result.passed ? `<p>${result.cause}</p>` : ""}
+          ${result.passed && result.sag > 0 ? `<p>Estimated sag ${(result.sag * 1000).toFixed(isolated ? 2 : 1)} mm.</p>` : ""}
           ${result.maxTwist >= .0001 ? `<p>Estimated twist ${(result.maxTwist * 180 / Math.PI).toFixed(2)}°.</p>` : ""}
           ${result.tipped ? `<p>${result.tipped} ${result.tipped === 1 ? "piece tipped" : "pieces tipped"}.</p>` : ""}
           ${result.fallen ? `<p>${result.fallen} ${result.fallen === 1 ? "piece fell" : "pieces fell"}.</p>` : ""}
           ${result.peak > 0 ? `<p>Peak demand ${Math.round(result.peak * 100)}% of limit</p><progress max="100" value="${Math.min(100, Math.round(result.peak * 100))}" aria-label="Structural stress"></progress>` : ""}
         </div>` : "";
     return `
-      <div class="test-total"><span>Total applied mass</span><strong>${total} kg</strong><span>${Math.round(total * M.gravity).toLocaleString("en-AU")} N downward</span></div>
+      ${importedBridges.length ? `<label><span class="field-label">Bridge to test</span><select id="test-target">
+        <option value="">Whole workspace</option>${importedBridges.map(piece => `<option value="${piece.id}" ${isolated && piece.id === testTarget ? "selected" : ""}>${escapeHtml(piece.stl.fileName)} · #${piece.id}</option>`).join("")}
+      </select></label>` : ""}
+      <div class="test-total"><span>Total applied mass</span><strong>${total} kg</strong><span>${(total * M.gravity).toLocaleString("en-AU", {maximumFractionDigits: 1})} N downward</span></div>
       <div class="test-controls">
         <span class="field-heading">${current ? "MOVE SELECTED WEIGHT" : "PLACE BY POSITION"}</span>
-        ${current ? "" : numberField("weight-mass", "Weight mass", weight, "kg", weightLimits, 1)}
+        ${current ? "" : numberField("weight-mass", "Weight mass", weight, "kg", weightLimits, .01)}
         <div class="field-row">
-          ${numberField("load-x", "X", current?.x ?? loadX, "m", [-10, 10], .1)}
-          ${numberField("load-z", "Z", current?.z ?? loadZ, "m", [-5, 5], .1)}
+          ${numberField("load-x", "X", current?.x ?? loadX, "mm", fieldLimits.x)}
+          ${numberField("load-z", "Z", current?.z ?? loadZ, "mm", fieldLimits.z)}
         </div>
         <button type="button" class="button outline" data-action="place">${icon(current ? "check" : "plus")} ${current ? "Move weight" : `Place ${weight} kg`}</button>
-        <button type="button" class="button primary" data-action="run" ${state.pieces.length || total ? "" : "disabled"}>${icon("play")} Run load test</button>
+        <button type="button" class="button primary" data-action="run" ${pieces.length || total ? "" : "disabled"}>${icon("play")} Run load test</button>
+        <button type="button" class="button outline" data-action="clear-all-loads" title="Remove weights from every test target" ${state.loads.length ? "" : "disabled"}>${icon("trash")} Remove all weights</button>
       </div>
       ${resultPanel}
       ${result ? `<div class="export-controls" aria-label="Test exports">
@@ -386,7 +489,7 @@
             <a class="button outline" href="${preparedFiles.mp4}" download="bridge-load-test.mp4">${icon("download")} Download MP4 video</a>`
           : `<button class="button outline" type="button" data-action="mp4" ${exportBusy ? "disabled" : ""}>${icon("play")} Render MP4 video</button>`}
         <label><span class="field-label">PDF build scale</span><select id="report-scale">
-          ${[[1, "As designed (1:1)"], [10, "1:10 · 1,000 mm span"], [20, "1:20 · 500 mm span"], [25, "1:25 · 400 mm span"]]
+          ${[[1, "Actual dimensions (1:1)"], ...[2, 4, 10, 20, 25].map(scale => [scale, `1:${scale} · ${M.millimetres(M.gapSpan / scale)} mm gap`])]
             .map(([value, title]) => `<option value="${value}" ${reportScale === value ? "selected" : ""}>${title}</option>`).join("")}
         </select></label>
         ${preparedFiles.pdf
@@ -394,14 +497,20 @@
           : `<button class="button outline" type="button" data-action="pdf" ${exportBusy ? "disabled" : ""}>${icon("download")} Create PDF report</button>`}
         <p id="export-status" class="export-status" role="status" ${exportMessage ? "" : "hidden"}>${exportMessage}</p>
       </div><button type="button" class="text-button" data-action="reset-test">${icon("refresh")} Reset test view</button>` : ""}
-      ${total ? `<ul class="load-list">${state.loads.map(load => `<li><button type="button" data-load-select="${load.id}" aria-pressed="${selectedLoad === load.id}" title="Select weight">${load.mass} kg · X ${load.x}, Z ${load.z}</button><button type="button" data-load-delete="${load.id}" title="Remove weight" aria-label="Remove ${load.mass} kg weight">${icon("close")}</button></li>`).join("")}</ul><button type="button" class="text-button" data-action="clear-loads">${icon("trash")} Clear weights</button>` : ""}
-      <p class="simulation-note">Gravity starts when you run the test. Pine self-weight is included and movement is magnified.</p>`;
+      ${loads.length ? `<ul class="load-list">${loads.map(load => `<li><button type="button" data-load-select="${load.id}" aria-pressed="${selectedLoad === load.id}" title="Select weight">${load.mass} kg · X ${M.millimetres(load.x)}, Z ${M.millimetres(load.z)} mm</button><button type="button" data-load-delete="${load.id}" title="Remove weight" aria-label="Remove ${load.mass} kg weight">${icon("close")}</button></li>`).join("")}</ul>` : ""}
+      ${loads.length && loads.length < state.loads.length ? `<button type="button" class="text-button" data-action="clear-loads">${icon("trash")} Clear this test’s weights</button>` : ""}
+      <p class="simulation-note">Gravity starts when you run the test. Pine self-weight is included and movement is magnified.</p>
+      ${isolated ? '<p class="simulation-note">The simulation estimates strength from the STL shape and treats it as connected pine.</p>' : ""}`;
   }
 
   function makePiece(kind, source = null, placement = null) {
     if (state.pieces.length >= maxPieces) {
       announce(`This design already has ${maxPieces} pieces.`);
-      return;
+      return false;
+    }
+    if (source?.stl && importedTriangles() + source.stl.count > STL.maxSceneFaces) {
+      announce("This design is at its limit for STL triangles.");
+      return false;
     }
     const settings = source || M.presets[kind];
     const place = placement ?? (source ? nextTo(source) : {x: M.banks[0].x, y: 0, z: 1.4});
@@ -423,6 +532,7 @@
       state.selected = p.id;
     });
     if (!placement) announce(`${p.name} added. Drag it or edit its settings.`);
+    return true;
   }
 
   function nextTo(piece) {
@@ -484,7 +594,7 @@
   async function exportTest(format) {
     if (!result || exportBusy) return;
     const test = result;
-    const trial = structuredClone({pieces: state.pieces, nails: state.nails, loads: state.loads, result, testedAt});
+    const trial = structuredClone({...testScope(), result, testedAt});
     const scale = reportScale;
     exportBusy = true;
     exportMessage = format === "mp4" ? "Preparing the video renderer…" : "Preparing the report…";
@@ -514,6 +624,7 @@
     edit(() => {
       state.pieces = state.pieces.filter(p => p.id !== state.selected);
       state.nails = state.nails.filter(j => j.a !== state.selected && j.b !== state.selected);
+      state.loads = state.loads.filter(load => load.testTarget !== state.selected);
       if (anchor === state.selected) anchor = null;
       state.selected = null;
     });
@@ -568,18 +679,19 @@
       return;
     }
     const exact = [x, z];
+    const {pieces, loads} = testScope();
     if (snap) {
-      x = Math.round(x * 10) / 10;
-      z = Math.round(z * 10) / 10;
-      if (!M.topAt(state.pieces, x, z)) [x, z] = exact.map(n => Math.round(n * 1000) / 1000);
+      x = M.fromMillimetres(Math.round(M.toMillimetres(x)));
+      z = M.fromMillimetres(Math.round(M.toMillimetres(z)));
+      if (!M.topAt(pieces, x, z)) [x, z] = exact.map(n => Math.round(n * 1000) / 1000);
     }
-    const top = M.topAt(state.pieces, x, z);
+    const top = M.topAt(pieces, x, z);
     if (!top) {
-      announce("Place the weight on a timber surface.");
+      announce("Place the weight on a bridge surface.");
       return;
     }
-    const current = moveSelected ? state.loads.find(load => load.id === selectedLoad) : null;
-    if (!current && state.loads.length >= maxLoads) {
+    const current = moveSelected ? loads.find(load => load.id === selectedLoad) : null;
+    if (!current && loads.length >= maxLoads) {
       announce(`You can place up to ${maxLoads} weights in one test.`);
       return;
     }
@@ -587,7 +699,10 @@
     loadZ = z;
     edit(() => {
       if (current) Object.assign(current, {x, z, y: top.y});
-      else state.loads.push({id: state.next++, mass: weight, x, z, y: top.y});
+      else {
+        const target = pieces.length === 1 && pieces[0].id === testTarget ? testTarget : null;
+        state.loads.push({id: state.next++, mass: weight, x, z, y: top.y, testTarget: target});
+      }
     });
   }
 
@@ -614,7 +729,7 @@
       markCut(state.pieces.find(piece => piece.id === state.selected));
     }
   };
-  $("#snap").onchange = event => { snap = +event.target.value; };
+  $("#snap").onchange = event => { snap = M.fromMillimetres(+event.target.value); };
   $("#orbit-tool").onclick = () => setTool("orbit");
   $("#undo").onclick = () => undo();
   $("#redo").onclick = () => undo(true);
@@ -625,6 +740,50 @@
     button.onclick = () => { scene.view(button.dataset.view); updateViews(); };
   });
   $("#help").onclick = () => $("#help-dialog").showModal();
+  $("#import-stl").onclick = () => {
+    pendingStl = null;
+    stlRead++;
+    $("#stl-form").reset();
+    stlPlacement();
+    stlStatus("Select an ASCII or binary STL file.");
+    $("#stl-dialog").showModal();
+  };
+  for (const id of ["#stl-close", "#stl-cancel"]) $(id).onclick = () => $("#stl-dialog").close();
+  $("#stl-file").onchange = async event => {
+    const request = ++stlRead;
+    pendingStl = null;
+    const [file] = event.target.files;
+    if (!file) {
+      stlStatus("Select an ASCII or binary STL file.");
+      return;
+    }
+    stlStatus("Reading the model…");
+    try {
+      if (file.size > STL.maxBytes) throw new Error("Choose an STL file no larger than 5 MB.");
+      const bytes = await file.arrayBuffer();
+      if (request !== stlRead || !$("#stl-dialog").open) return;
+      pendingStl = {asset: STL.parse(bytes), fileName: file.name};
+      stlPlacement();
+    } catch (error) {
+      if (request === stlRead && $("#stl-dialog").open) stlStatus(error.message, true);
+    }
+  };
+  for (const id of ["#stl-units", "#stl-up", "#stl-scale", "#stl-as-bridge"]) $(id).addEventListener("input", stlPlacement);
+  $("#stl-form").onsubmit = event => {
+    event.preventDefault();
+    const sizes = stlPlacement();
+    if (!sizes) return;
+    const stl = STL.encode(pendingStl.asset, $("#stl-up").value, pendingStl.fileName);
+    const piece = {...sizes, stl, name: "STL part", color: "#74979c", shape: "square",
+      x: M.banks[0].x, y: sizes.h / 2, z: 1.4, rx: 0, ry: 0, rz: 0};
+    const complete = $("#stl-as-bridge").checked;
+    const placement = complete ? M.fitStlBridge(piece) : state.pieces.some(other => M.touching(piece, other, 0)) ? nextTo(piece) : piece;
+    if (makePiece("stl", piece, placement)) {
+      $("#stl-dialog").close();
+      pendingStl = null;
+      announce(complete ? fittedMessage : "STL added. Select its dimensions to resize it.");
+    }
+  };
   $("#measurements-body").addEventListener("click", event => {
     const row = event.target.closest("[data-measure-piece]");
     if (!row) return;
@@ -654,6 +813,7 @@
       mode = "build";
       anchor = null;
       selectedLoad = null;
+      testTarget = null;
     });
   }
   $("#new-design").onclick = () => requestDesign(false);
@@ -665,9 +825,24 @@
   inspector.addEventListener("toggle", event => {
     if (event.target.querySelector("#piece-list") && event.target.isConnected) listOpen = event.target.open;
   }, true);
+  function updateWeightField(field) {
+    if (Number.isFinite(field.valueAsNumber)) weight = M.clamp(Math.round(field.valueAsNumber * 100) / 100, ...weightLimits);
+    inspector.querySelector('[data-action="place"]').lastChild.textContent = ` Place ${weight} kg`;
+    $$("[data-weight]").forEach(button => button.setAttribute("aria-pressed", +button.dataset.weight === weight));
+  }
+  inspector.addEventListener("input", event => {
+    if (event.target.dataset.field === "weight-mass") updateWeightField(event.target);
+  });
   inspector.addEventListener("change", event => {
     const field = event.target.dataset.field;
-    if (event.target.id === "report-scale") {
+    if (event.target.id === "test-target") {
+      testTarget = +event.target.value || null;
+      selectedLoad = null;
+      loadX = loadZ = 0;
+      result = null;
+      clearPreparedFiles();
+      render();
+    } else if (event.target.id === "report-scale") {
       reportScale = +event.target.value;
       clearPreparedFiles("pdf");
       render();
@@ -677,47 +852,61 @@
       else choosePiece(piece);
     } else if (field === "rotation-axis") {
       rotationAxis = event.target.value;
+    } else if (field === "lock-size") {
+      const piece = state.pieces.find(p => p.id === state.selected);
+      if (piece?.stl) {
+        edit(() => { piece.lockSize = event.target.checked; }, undefined, () => true);
+      }
     } else if (field === "cut") {
       const piece = state.pieces.find(p => p.id === state.selected);
-      if (piece && Number.isFinite(event.target.valueAsNumber)) cutDistance = M.clamp(event.target.valueAsNumber, ...sawLimits(piece));
-      event.target.value = cutDistance;
+      const value = fieldValue(event.target);
+      if (piece && Number.isFinite(value)) cutDistance = M.clamp(value, ...sawLimits(piece));
+      event.target.value = fieldDisplay(cutDistance);
       scene.request();
     } else if (field === "weight-mass") {
-      if (Number.isFinite(event.target.valueAsNumber)) weight = M.clamp(Math.round(event.target.valueAsNumber), ...weightLimits);
+      updateWeightField(event.target);
       event.target.value = weight;
-      inspector.querySelector('[data-action="place"]').lastChild.textContent = ` Place ${weight} kg`;
-      $$("[data-weight]").forEach(button => button.setAttribute("aria-pressed", +button.dataset.weight === weight));
     } else if (field === "load-x" || field === "load-z") {
-      if (!event.target.validity.badInput && event.target.value !== "") {
-        if (field === "load-x") loadX = M.clamp(event.target.valueAsNumber, -10, 10);
-        else loadZ = M.clamp(event.target.valueAsNumber, -5, 5);
+      const value = fieldValue(event.target);
+      if (Number.isFinite(value)) {
+        if (field === "load-x") loadX = M.clamp(value, ...fieldLimits.x);
+        else loadZ = M.clamp(value, ...fieldLimits.z);
       }
     } else if (field) {
       const p = state.pieces.find(p => p.id === state.selected);
       if (!p) return;
+      const entered = fieldValue(event.target);
       const value = field === "shape"
         ? event.target.value
-        : Number.isFinite(event.target.valueAsNumber) ? M.clamp(event.target.valueAsNumber, ...fieldLimits[field]) : p[field];
+        : Number.isFinite(entered) ? M.clamp(entered, ...dimensionLimits(p, field)) : p[field];
       if (value !== p[field]) {
         const joints = state.nails.length;
         edit(() => {
           const keepBase = !["x", "y", "z"].includes(field);
           const beforeBottom = keepBase ? M.bottom(p) : 0;
-          p[field] = value;
+          if (p.stl && p.lockSize !== false && dimensions.includes(field)) {
+            const minScale = Math.max(...dimensions.map(key => dimensionLimits(p, key)[0] / p[key]));
+            const maxScale = Math.min(...dimensions.map(key => dimensionLimits(p, key)[1] / p[key]));
+            const scale = M.clamp(value / p[field], minScale, maxScale);
+            dimensions.forEach(key => { p[key] *= scale; });
+          } else p[field] = value;
           if (field === "shape" && value !== "cut") delete p.profile;
           if (keepBase) p.y += beforeBottom - M.bottom(p);
           detachSeparatedNails(p);
-          if (tool === "saw") {
+          if (tool === "saw" && !p.stl) {
             const bounds = sawLimits(p);
             cutDistance = bounds[1] < bounds[0] ? null : M.clamp(cutDistance ?? p.l / 2, ...bounds);
           }
-        }, undefined, () => joints === state.nails.length && field !== "shape" && field !== "l" && tool !== "saw");
+        }, undefined, () => joints === state.nails.length && field !== "shape" && (field !== "l" || p.stl) && tool !== "saw");
         if (event.target.isConnected) {
-          event.target.value = value;
-          inspector.querySelector('[data-field="y"]').value = Number(p.y.toFixed(4));
-          $("#selected-mass").textContent = `#${p.id} · ${M.pineMass(p).toFixed(2)} kg pine`;
+          event.target.value = field === "shape" ? p[field] : fieldDisplay(p[field], event.target.dataset.unit);
+          if (p.stl && dimensions.includes(field)) dimensions.forEach(key => {
+            inspector.querySelector(`[data-field="${key}"]`).value = fieldDisplay(p[key]);
+          });
+          inspector.querySelector('[data-field="y"]').value = fieldDisplay(p.y);
+          $("#selected-mass").textContent = selectedMass(p);
         }
-      } else event.target.value = value;
+      } else event.target.value = field === "shape" ? value : fieldDisplay(value, event.target.dataset.unit);
     }
   });
   inspector.addEventListener("keydown", event => {
@@ -749,13 +938,27 @@
     }
     if (action === "saw") sawPiece();
     if (action === "delete") removePiece();
-    if (action === "place") {
-      const x = inspector.querySelector('[data-field="load-x"]').valueAsNumber;
-      const z = inspector.querySelector('[data-field="load-z"]').valueAsNumber;
-      positionWeight(M.clamp(x, -10, 10), M.clamp(z, -5, 5), false);
+    if (action === "fit-stl") {
+      const piece = state.pieces.find(p => p.id === state.selected);
+      if (piece?.stl) {
+        const fitted = M.fitStlBridge(piece);
+        if (dimensions.some(key => fitted[key] > dimensionLimits(fitted, key)[1])) {
+          announce("This model’s proportions exceed the workspace limits. Check its up axis.");
+        } else {
+          movePiece(piece, fitted);
+          announce(fittedMessage);
+        }
+      }
     }
-    if (action === "run" && (state.pieces.length || state.loads.length)) {
-      result = M.simulate(state);
+    if (action === "place") {
+      const mass = inspector.querySelector('[data-field="weight-mass"]');
+      if (mass) updateWeightField(mass);
+      const x = fieldValue(inspector.querySelector('[data-field="load-x"]'));
+      const z = fieldValue(inspector.querySelector('[data-field="load-z"]'));
+      positionWeight(M.clamp(x, ...fieldLimits.x), M.clamp(z, ...fieldLimits.z), false);
+    }
+    if (action === "run") {
+      result = M.simulate(testScope());
       testedAt = Date.now();
       clearPreparedFiles();
       render();
@@ -766,7 +969,17 @@
       render();
     }
     if (action === "mp4" || action === "pdf") exportTest(action);
-    if (action === "clear-loads") edit(() => { state.loads = []; selectedLoad = null; });
+    if (action === "clear-all-loads" && state.loads.length) {
+      edit(() => {
+        state.loads = [];
+        selectedLoad = null;
+      });
+      announce("All weights removed. Use Undo to restore them.");
+    }
+    if (action === "clear-loads") {
+      const ids = new Set(testScope().loads.map(load => load.id));
+      edit(() => { state.loads = state.loads.filter(load => !ids.has(load.id)); selectedLoad = null; });
+    }
     if (joint) {
       const [a, b] = [state.selected, +joint].sort((x, y) => x - y);
       const indexed = state.nails.findIndex(j => j.a === a && j.b === b);
@@ -845,8 +1058,9 @@
       : scene.onPlane(...position, 1, .22));
     if (!point) return null;
     const rounded = [snapped("x", point[0]), snapped("z", point[2])];
-    const [x, z] = M.topAt(state.pieces, ...rounded) ? rounded : [point[0], point[2]].map(n => Math.round(n * 1000) / 1000);
-    const top = (hit?.piece || side) && M.topAt(state.pieces, x, z);
+    const {pieces} = testScope();
+    const [x, z] = M.topAt(pieces, ...rounded) ? rounded : [point[0], point[2]].map(n => Math.round(n * 1000) / 1000);
+    const top = (hit?.piece || side) && M.topAt(pieces, x, z);
     return {load: {...drag.movingLoad, mass: drag.movingLoad?.mass ?? drag.mass, x, z}, y: (top ? top.y : point[1]) + .22,
       supported: !!top};
   }
@@ -883,7 +1097,7 @@
       positionWeight(load.x, load.z, false);
       return;
     }
-    announce("Place weights on the timber deck before running the test.");
+    announce("Place weights on the bridge deck before running the test.");
   }
 
   for (const palette of [$("#materials"), $("#weights")]) {

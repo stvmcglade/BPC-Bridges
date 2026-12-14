@@ -43,6 +43,51 @@
     return output;
   }
 
+  const stlStrips = new WeakMap();
+
+  function splitStlAt(face, x) {
+    const before = [];
+    const after = [];
+    face.forEach((point, i) => {
+      const next = face[(i + 1) % face.length];
+      const a = point[0] - x;
+      const b = next[0] - x;
+      if (a <= 0) before.push(point);
+      if (a >= 0) after.push(point);
+      if ((a < 0 && b > 0) || (a > 0 && b < 0)) {
+        const ratio = a / (a - b);
+        const edge = [x, point[1] + (next[1] - point[1]) * ratio, point[2] + (next[2] - point[2]) * ratio];
+        before.push(edge);
+        after.push(edge);
+      }
+    });
+    return [before, after];
+  }
+
+  function stlSpanFaces(model, samples, origin) {
+    const cached = stlStrips.get(model);
+    if (cached?.samples === samples) return cached.faces;
+    // Split only the render mesh so broad, flat STL faces can follow the computed profile.
+    const cuts = samples.map(sample => origin + sample.s);
+    const faces = [];
+    for (let i = 0; i < model.vertices.length; i += 3) {
+      let remaining = model.vertices.slice(i, i + 3);
+      const [a, b, c] = remaining;
+      const start = Math.min(a[0], b[0], c[0]);
+      const end = Math.max(a[0], b[0], c[0]);
+      for (const x of cuts) {
+        if (x <= start + 1e-8) continue;
+        if (x >= end - 1e-8) break;
+        const [strip, next] = splitStlAt(remaining, x);
+        faces.push(strip);
+        remaining = next;
+      }
+      faces.push(remaining);
+    }
+    stlStrips.set(model, {samples, faces});
+    return faces;
+  }
+
   function woodGrain(ctx, face, color, strength) {
     const {screen, local} = face;
     if (screen.length !== 4) return;
@@ -212,6 +257,7 @@
         if (face.ghost || face.sinking || (face.piece && face.piece.id === skipPiece) || (skipWeights && face.load)) continue;
         if (!face.piece && !face.load && !face.bank) continue;
         if (topOnly && face.normal[1] <= .18) continue;
+        if (face.bounds && (x < face.bounds[0] || x > face.bounds[1] || y < face.bounds[2] || y > face.bounds[3])) continue;
         const divisor = dot(face.normal, this.eye);
         if (divisor <= .00001) continue;
         const depth = dot(face.normal, sub(face.world[0], origin)) / divisor;
@@ -260,7 +306,8 @@
         this.line([i, level, -30], [i, level, 30], color);
         this.line([-30, level, i], [30, level, i], color);
       }
-      const water = [[-5, M.waterLevel, -2.42], [-5, M.waterLevel, 2.42], [5, M.waterLevel, 2.42], [5, M.waterLevel, -2.42]];
+      const edge = M.gapSpan / 2;
+      const water = [[-edge, M.waterLevel, -2.42], [-edge, M.waterLevel, 2.42], [edge, M.waterLevel, 2.42], [edge, M.waterLevel, -2.42]];
       const projected = water.map(v => this.project(v));
       polygon(ctx, projected);
       const fill = ctx.createLinearGradient(0, Math.min(...projected.map(p => p[1])), 0, Math.max(...projected.map(p => p[1])) + 1);
@@ -271,13 +318,13 @@
       ctx.strokeStyle = "#7faf9a54";
       ctx.stroke();
       for (let i = 0; i < 47; i++) {
-        const x = -4.86 + ((i * 4751) % 970) / 100;
+        const x = -edge + .14 + ((i * 4751) % 970) / 970 * (2 * edge - .3);
         const z = -2.29 + ((i * 2999) % 440) / 100;
-        this.line([x, -1.635, z], [Math.min(4.95, x + .17 + ((i * 79) % 81) / 100), -1.635, z], i % 4 === 0 ? "#a4c9b066" : "#8bb6a93a");
+        this.line([x, -1.635, z], [Math.min(edge - .05, x + .17 + ((i * 79) % 81) / 100), -1.635, z], i % 4 === 0 ? "#a4c9b066" : "#8bb6a93a");
       }
     }
 
-    displacement(values, s) {
+    displacement(values, s, magnification) {
       if (!values?.length) return 0;
       const after = values.findIndex(v => v.s >= s);
       let y = values[after === -1 ? values.length - 1 : after].y;
@@ -286,13 +333,13 @@
         const b = values[after];
         y = a.y + (b.y - a.y) * (s - a.s) / (b.s - a.s);
       }
-      return clamp(y * 12, -1.3, .5);
+      return clamp(y * magnification, -1.3, .5);
     }
 
     testMotion(piece, result, elapsed) {
       if (!result) return null;
       const pose = result.poses[piece.id];
-      const fallTime = pose?.drop ? clamp(Math.sqrt(2 * Math.abs(pose.drop) / M.gravity) * 1000, 150, 1000) : 0;
+      const fallTime = pose?.drop ? clamp(Math.sqrt(2 * Math.abs(pose.drop) * M.metresPerUnit / M.gravity) * 1000, 150, 1000) : 0;
       const fallTimeFraction = fallTime ? progress(elapsed, 0, fallTime) : 1;
       const drop = (pose?.drop || 0) * fallTimeFraction ** 2;
       const tipStart = Math.max(140, fallTime);
@@ -305,21 +352,33 @@
       const profile = result.twist[piece.id];
       const axis = M.basis(piece)[0];
       const center = [piece.x, piece.y, piece.z];
-      return {sinking, opacity, values, transform: (point, s = dot(sub(point, center), axis)) => {
-        let moved = [point[0], point[1] + drop, point[2]];
-        if (pose?.angle) {
-          moved = rotateAround(moved, pose.pivot, pose.axis, tilt);
-          moved[1] -= 1.65 * progress(tip, .65, 1) ** 2;
+      const spansWater = result.worldSpans?.[piece.id];
+      const spanOrigin = spansWater ? piece.x : undefined;
+      const flexingStl = !!(spansWater && flex && values?.length > 1 && !pose?.angle);
+      const sag = spansWater && values ? Math.max(...values.map(value => Math.abs(value.y))) : 0;
+      // Scale the entire curve together to make small deflections visible without flattening the peak.
+      const magnification = spansWater && sag ? Math.min(500, 5 / Math.sqrt(sag), 1.25 / sag) : 12;
+      return {sinking, opacity, values, spanOrigin, flexingStl,
+        transform: (point, s = spansWater ? point[0] - spanOrigin : dot(sub(point, center), axis)) => {
+          let moved = [point[0], point[1] + drop, point[2]];
+          if (pose?.angle) {
+            moved = rotateAround(moved, pose.pivot, pose.axis, tilt);
+            moved[1] -= 1.65 * progress(tip, .65, 1) ** 2;
+            return moved;
+          }
+          const roll = M.twistAngle(profile, spansWater ? spanOrigin + s : point[0]);
+          if (roll) moved = rotateAround(moved, [moved[0], .26, profile.centerZ], [1, 0, 0], clamp(roll * 16, -.34, .34) * flex);
+          moved[1] += this.displacement(values, s, magnification) * flex;
           return moved;
         }
-        const roll = M.twistAngle(profile, point[0]);
-        if (roll) moved = rotateAround(moved, [moved[0], .26, profile.centerZ], [1, 0, 0], clamp(roll * 16, -.34, .34) * flex);
-        moved[1] += this.displacement(values, s) * flex;
-        return moved;
-      }};
+      };
     }
 
     collect(object, options = {}) {
+      if (object.stl) {
+        this.collectStl(object, options);
+        return;
+      }
       const geometry = mesh(object);
       geometry.faces.forEach(face => {
         const vertices = face.map(i => ({local: geometry.local[i], world: geometry.vertices[i]}));
@@ -341,6 +400,43 @@
       });
     }
 
+    collectStl(piece, options) {
+      const model = M.stlGeometry(piece);
+      if (options.flexingStl) {
+        const moved = new Map();
+        for (const face of stlSpanFaces(model, options.values, options.spanOrigin)) {
+          const world = face.map(point => {
+            if (!moved.has(point)) moved.set(point, options.transform(point));
+            return moved.get(point);
+          });
+          this.collectStlFace(world, options);
+        }
+        return;
+      }
+      const vertices = options.transform
+        ? model.vertices.map((point, i) => options.transform(point, options.spanOrigin === undefined ? model.local[i][0] : undefined))
+        : model.vertices;
+      for (let i = 0; i < vertices.length; i += 3) {
+        this.collectStlFace(vertices.slice(i, i + 3), options);
+      }
+    }
+
+    collectStlFace(world, options) {
+      let normal = M.unit(cross(sub(world[1], world[0]), sub(world.at(-1), world[0])));
+      const facing = dot(normal, this.eye);
+      if (Math.abs(facing) < .005) return;
+      if (facing < 0) {
+        normal = mul(normal, -1);
+        world.reverse();
+      }
+      const screen = world.map(point => this.project(point));
+      const xs = screen.map(point => point[0]);
+      const ys = screen.map(point => point[1]);
+      const bounds = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+      const depth = screen.reduce((sum, point) => sum + point[2], 0) / screen.length;
+      this.faces.push({...options, imported: true, normal, screen, world, bounds, depth});
+    }
+
     paintFace(face, data) {
       const ctx = this.ctx;
       const n = face.normal;
@@ -354,8 +450,15 @@
       if (face.ghost) ctx.globalAlpha = .8;
       if (face.sinking) ctx.globalAlpha = face.opacity;
       polygon(ctx, face.screen);
-      ctx.fillStyle = scaled(color, shade);
+      ctx.fillStyle = scaled(color, selected && face.imported ? shade * 1.12 : shade);
       ctx.fill();
+      if (face.imported) {
+        ctx.strokeStyle = ctx.fillStyle;
+        ctx.lineWidth = .56;
+        ctx.stroke();
+        ctx.restore();
+        return;
+      }
       if (face.piece) woodGrain(ctx, face, color, shade);
       ctx.strokeStyle = highlighted ? (critical ? "#ffc285" : "#e4f5a6") : scaled(color, face.segmented ? shade : shade * .69);
       ctx.lineWidth = highlighted ? 1.25 : .66;
@@ -373,15 +476,16 @@
       return height;
     }
 
-    dimension(label = "10 m span") {
+    dimension(label = `${M.millimetres(M.gapSpan)} mm gap`) {
       const ctx = this.ctx;
       const side = this.camera.mode === "side";
       const behind = !side && this.eye[2] < 0;
       const z = side ? 0 : behind ? -3.02 : 3.02;
       const y = side ? -.91 : -1.71;
       const tint = "#a4c0a4";
-      this.line([-5, y, z], [5, y, z], "#a7c2a678");
-      [-5, 5].forEach(x => {
+      const edge = M.gapSpan / 2;
+      this.line([-edge, y, z], [edge, y, z], "#a7c2a678");
+      [-edge, edge].forEach(x => {
         if (side) this.line([x, y - .12, z], [x, y + .12, z], tint);
         else this.line([x, y, z - .17], [x, y, z + .17], tint);
       });
@@ -396,6 +500,7 @@
       ctx.fill();
       ctx.fillStyle = "#d2e2c8";
       ctx.fillText(label, x, labelY + 4);
+      return [x, labelY, width / 2];
     }
 
     liftHit(x, y) {
@@ -579,7 +684,8 @@
         const offset = stack.get(key) || 0;
         const startY = top?.y ?? load.y ?? .5;
         const y = startY + offset - (unsupported ? Math.max(.25, startY - M.waterLevel + .48) * fraction ** 2 : 0);
-        const transform = movement && (point => movement.transform(point));
+        const station = movement?.spanOrigin === undefined ? undefined : load.x - movement.spanOrigin;
+        const transform = movement && (point => movement.transform(point, station));
         const height = this.collectWeight(load, y, {transform, opacity, sinking: movement?.sinking || unsupported});
         stack.set(key, offset + height + .12);
         const point = [load.x, y + height + .27, load.z];
@@ -595,7 +701,7 @@
       this.faces.forEach(face => { face.layer = layer(face); });
       this.faces.sort((a, b) => a.layer - b.layer || a.depth - b.depth).forEach(face => this.paintFace(face, data));
       this.drawJoints(data, motion);
-      this.dimension(data.spanLabel);
+      this.dimensionBadge = this.dimension(data.spanLabel);
       ctx.textAlign = "center";
       for (const label of labels) {
         if (label.bank) {

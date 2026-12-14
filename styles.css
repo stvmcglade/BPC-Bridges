@@ -60,6 +60,7 @@ h1 span{color:#72904a}
 .text-button svg{width:16px;height:16px}
 .supply-note{color:var(--muted);font-size:14px;line-height:1.55}
 .view-panel{overflow:hidden;display:flex;flex-direction:column}
+.workspace:has(#test-supplies:not([hidden])) .view-panel{align-self:start}
 .view-header,.view-footer{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:0 13px;color:#3e5043}
 .view-header{min-height:50px;font-size:14px}
 .view-header>div:first-child,.view-footer>span{display:flex;align-items:center;gap:8px}
@@ -131,6 +132,18 @@ select{width:100%;border:1px solid #dce3d8;border-radius:7px;background:#fbfcf9 
 .test-result.fail progress{accent-color:#ad5138}
 .cut-controls{border:1px solid #e6dcc3;background:#fbf8ef;border-radius:9px;padding:9px;margin:10px 0}
 .cut-controls label{display:block}
+.import-card{margin-top:7px}
+.stl-art{background:#e3eeed;color:#3b6465}
+.stl-art svg{width:22px;height:22px}
+.stl-detail{margin-bottom:9px}
+.stl-detail strong,.stl-detail small{overflow-wrap:anywhere}
+.stl-lock{display:flex;align-items:center;gap:6px;margin-top:7px;font-size:13px;color:#385246}
+.stl-lock input{accent-color:#527e64}
+.import-file{display:block;margin-top:13px}
+.import-file input{max-width:100%;font-size:14px}
+.stl-options{display:grid;grid-template-columns:1.15fr .9fr .85fr;gap:7px;margin-top:13px}
+.stl-status{margin-top:10px;min-height:20px;font-size:14px}
+.stl-status[data-error=true]{color:#8c3427}
 .cut-controls .button{width:100%;margin-top:7px}
 .rotate-controls,.export-controls{border:1px solid #dce7d5;background:#f7faf3;border-radius:9px;padding:9px;margin:10px 0}
 .rotate-controls .inspector-actions{margin-top:7px}
