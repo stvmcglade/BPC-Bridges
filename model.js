@@ -15,6 +15,12 @@
     brace: {name: "Diagonal brace", description: "Add reinforcement", shape: "tapered", l: 3.4, h: .24, w: .22, rz: 35, ry: 0, rx: 0, color: "#bd8655"},
     gusset: {name: "Gusset plate", description: "Strengthen joints", shape: "triangle", l: 1.1, h: .75, w: .14, rz: 0, ry: 0, rx: 0, color: "#b97347"}
   };
+  const tablePresets = {
+    beam: {...presets.beam, name: "Table leg", description: "Floor supports", l: 6, h: .6, w: .6, rz: 90},
+    deck: {...presets.deck, name: "Tabletop", description: "Work surface", l: 8, h: .32, w: 5.4, ry: 0},
+    brace: {...presets.brace, name: "Brace", description: "Resist sideways motion", l: 3.6},
+    gusset: presets.gusset
+  };
   const shapes = {square: "Rectangular", tapered: "Bevelled ends", triangle: "Triangular"};
   // Keep saved dimensions independent of the distance between the supports.
   const millimetresPerUnit = 72;
@@ -30,6 +36,7 @@
     {id: "west", x: -halfGap - 1.18, y: -.91, z: 0, l: 2.36, h: 1.82, w: 4.8, shape: "square"},
     {id: "east", x: halfGap + 1.18, y: -.91, z: 0, l: 2.36, h: 1.82, w: 4.8, shape: "square"}
   ];
+  const tableFloor = {id: "table-floor", x: 0, y: -.12, z: 0, l: 20, h: .24, w: 14, shape: "square"};
   const waterLevel = -1.64;
   const gravity = 9.80665;
   const pine = {density: 545, elasticity: 10e9, shearModulus: 670e6, bending: 17e6, tension: 7.7e6, compression: 18e6, shear: 2.6e6};
@@ -375,7 +382,7 @@
     return exits;
   }
 
-  function settleGravity(pieces, nails) {
+  function settleGravity(pieces, nails, table) {
     const links = new Map(pieces.map(piece => [piece.id, []]));
     for (const {a, b} of nails) {
       if (!links.has(a) || !links.has(b)) continue;
@@ -383,7 +390,8 @@
       links.get(b).push(a);
     }
     const bodies = new Map(pieces.map(piece => [piece.id, gravityBody(piece)]));
-    const supports = banks.map(gravityBody);
+    const supports = (table ? [tableFloor] : banks).map(gravityBody);
+    const ground = table ? 0 : waterLevel;
     const waiting = [];
     const seen = new Set();
     for (const {id} of pieces) {
@@ -400,7 +408,7 @@
       const members = ids.map(member => bodies.get(member));
       const low = Math.min(...members.map(body => body.y[0]));
       const high = Math.max(...members.map(body => body.y[1]));
-      const group = {members, water: waterLevel - low, sink: Math.min(-.15, waterLevel - high - .18), offset: -Infinity, contacts: []};
+      const group = {members, lowestDrop: ground - low, sink: Math.min(-.15, ground - high - .18), offset: -Infinity, contacts: []};
       members.forEach(member => { member.group = group; });
       waiting.push(group);
     }
@@ -413,7 +421,7 @@
           const bearing = imported ? stlBearing(body.piece, obstacle.piece) : null;
           const verticalOffset = imported ? bearing ? -bearing.bottom : -Infinity : verticalContact(body, obstacle);
           const contact = verticalOffset + offset;
-          if (Number.isFinite(contact) && verticalOffset <= .065 && (contact >= group.water || imported)) {
+          if (Number.isFinite(contact) && verticalOffset <= .065 && (contact >= group.lowestDrop - 1e-7 || imported)) {
             const landing = contact > -.004 ? 0 : contact;
             group.offset = Math.max(group.offset, landing);
             group.contacts.push({body, obstacle, landing, y: obstacle.y[1] + offset});
@@ -493,18 +501,24 @@
       moment[0] += (x + nx) * cross;
       moment[1] += (y + ny) * cross;
     });
-    const [x, , z] = worldPoint(p, [...moment.map(n => n / (3 * twiceArea)), 0]);
-    return {mass: pineMass(p), x, z};
+    const [x, y, z] = worldPoint(p, [...moment.map(n => n / (3 * twiceArea)), 0]);
+    return {mass: pineMass(p), x, y, z};
   }
 
   function simulate(state) {
+    const table = state.workshop === "table";
+    const acceleration = table ? state.acceleration ?? 0 : 0;
     const existing = new Map(state.pieces.map(p => [p.id, p]));
     const nails = state.nails.filter(j => existing.has(j.a) && existing.has(j.b) && touching(existing.get(j.a), existing.get(j.b)));
-    const {settled, falling, bodies} = settleGravity(state.pieces, nails);
-    const loads = state.loads.map(load => ({...load, target: topAt(state.pieces, load.x, load.z)}));
+    const {settled, falling, bodies} = settleGravity(state.pieces, nails, table);
+    const loads = state.loads.map(load => ({...load, placement: weightPlacement(state.pieces, load)}));
+    const contactLoads = loads.flatMap(load => (load.placement?.contacts ?? []).map(contact => ({
+      x: contact.x, y: contact.y, z: contact.z, mass: load.mass * contact.share,
+      target: {piece: contact.piece, y: contact.y}, wide: !!load.placement.width
+    })));
     const massByGroup = new Map(settled.map(group => [group, group.members.map(sampleWoodMass)]));
-    for (const load of loads) {
-      const target = load.target && bodies.get(load.target.piece.id);
+    for (const load of contactLoads) {
+      const target = bodies.get(load.target.piece.id);
       massByGroup.get(target?.group)?.push(load);
     }
     const massCenters = new Map();
@@ -513,15 +527,17 @@
       const mass = masses.reduce((sum, item) => sum + item.mass, 0);
       const center = [masses.reduce((sum, item) => sum + item.mass * item.x, 0) / mass,
         masses.reduce((sum, item) => sum + item.mass * item.z, 0) / mass];
-      massCenters.set(group, center);
+      const y = masses.reduce((sum, item) => sum + item.mass * item.y, 0) / mass;
+      massCenters.set(group, {center, y});
       const parents = new Set(group.contacts.map(contact => contact.obstacle.group));
       for (const parent of parents) {
-        massByGroup.get(parent)?.push({mass: mass / parents.size, x: center[0], z: center[1]});
+        massByGroup.get(parent)?.push({mass: mass / parents.size, x: center[0], y: y + group.offset - parent.offset, z: center[1]});
       }
     }
 
     const poses = {};
     const stable = [];
+    const floorContacts = new Map();
     const tippedGroups = new Map();
     let tipped = 0;
     for (const group of settled) {
@@ -529,7 +545,17 @@
       const lostSupport = group.contacts.find(contact => tippedGroups.has(contact.obstacle.group));
       let tip;
       if (support.length) {
-        tip = tippingPose(group, support, massCenters.get(group));
+        const {center, y} = massCenters.get(group);
+        tip = tippingPose(group, support, center);
+        if (!tip && acceleration) {
+          const floor = Math.max(...support.map(contact => contact.y));
+          const height = Math.max(0, y + group.offset - floor);
+          // At the peak, horizontal ground acceleration moves the effective load line.
+          const shift = height * acceleration;
+          const direction = unit([1, .38]);
+          tip = tippingPose(group, support, add(center, mul(direction, shift))) ??
+            tippingPose(group, support, sub(center, mul(direction, shift)));
+        }
       } else if (lostSupport) {
         tip = {...tippedGroups.get(lostSupport.obstacle.group), drop: group.offset};
       }
@@ -538,8 +564,15 @@
         tipped += group.members.length;
       }
       for (const {piece} of group.members) {
-        poses[piece.id] = tip || {drop: group.offset};
-        if (!tip) stable.push({...piece, y: piece.y + group.offset});
+        const [centerX, centerZ] = massCenters.get(group).center;
+        poses[piece.id] = tip || {drop: group.offset, ...(acceleration ? {rockPivot: [centerX, Math.max(...support.map(contact => contact.y), 0), centerZ]} : {})};
+        if (tip) continue;
+        const landed = {...piece, y: piece.y + group.offset};
+        stable.push(landed);
+        if (table) {
+          const onFloor = support.some(contact => contact.body.piece.id === piece.id && contact.obstacle.piece === tableFloor);
+          floorContacts.set(piece.id, onFloor ? floorBearings(landed) : []);
+        }
       }
     }
     for (const group of falling) {
@@ -547,33 +580,47 @@
     }
 
     const total = Math.round(loads.reduce((sum, load) => sum + load.mass, 0) * 100) / 100;
-    const stableLoads = loads.filter(load => load.target && !poses[load.target.piece.id].lost);
-    const contacts = new Map(stable.map(piece => [piece.id, supportContacts(piece)]));
+    const stableLoads = contactLoads.filter(load => !poses[load.target.piece.id].lost).map(load => ({
+      ...load, target: {...load.target, y: load.target.y + poses[load.target.piece.id].drop}
+    }));
+    const contacts = table ? floorContacts : new Map(stable.map(piece => [piece.id, supportContacts(piece)]));
     const connections = nails.filter(j => contacts.has(j.a) && contacts.has(j.b));
     const components = connectedComponents(stable, connections, contacts);
-    const spans = [...components.values()].some(component => component.banks.size === 2);
-    const imported = state.pieces.some(isStlBridge);
-    const result = stableLoads.length || spans
-      ? analyze({pieces: stable, nails: connections, loads: stableLoads})
-      : {passed: spans, movement: {}, peak: 0, sag: 0, limit: null, cause: imported
+    const supported = [...components.values()].some(component => component.banks.size >= (table ? 1 : 2));
+    const imported = !table && state.pieces.some(isStlBridge);
+    const result = stableLoads.length || supported
+      ? analyze({pieces: stable, nails: connections, loads: stableLoads}, contacts, table)
+      : {passed: false, movement: {}, peak: 0, sag: 0, limit: null, cause: table ? "The design lost its support on the floor." : imported
         ? `${bearingRequirement} In Build, select the STL and choose Fit across supports.`
         : `No connected timber spans both supports. ${bearingRequirement}`};
-    const lostLoad = loads.find(load => !load.target || poses[load.target.piece.id].lost);
-    if (lostLoad) {
+    const lostContact = contactLoads.find(load => poses[load.target.piece.id].lost);
+    const fallenCount = state.pieces.length - stable.length;
+    if (lostContact || loads.some(load => !load.placement)) {
       result.passed = false;
-      result.critical = lostLoad.target?.piece.id;
+      result.critical = lostContact?.target.piece.id;
       result.cause = poses[result.critical]?.angle
-        ? lostLoad.target?.piece.stl
+        ? !table && lostContact?.target.piece.stl
           ? "The imported bridge tipped. Check that both ends rest on the supports and try centring the weights."
           : "A loaded piece tipped past its support."
-        : lostLoad.target?.piece.stl
+        : !table && lostContact?.target.piece.stl
           ? `The imported bridge could not support the weight. ${bearingRequirement}`
           : "A weight fell when its support gave way.";
       result.limit = null;
     }
-    const {twist, maxTwist} = bridgeTwist(stable, stableLoads, connections, contacts, components);
-    const loadTargets = Object.fromEntries(loads.map(load => [load.id, load.target ? {id: load.target.piece.id, y: load.target.y} : null]));
-    return {...result, total, poses, twist, maxTwist, loadTargets, tipped, fallen: state.pieces.length - stable.length};
+    if (table && fallenCount) {
+      result.passed = false;
+      result.cause = tipped
+        ? acceleration ? "The design tipped during the shaking." : "Part of the design tipped under gravity and load."
+        : "Part of the design lost its support.";
+    }
+    const {twist, maxTwist} = table ? {twist: {}, maxTwist: 0} : bridgeTwist(stable, stableLoads, connections, contacts, components);
+    const loadTargets = Object.fromEntries(loads.map(({id, placement}) => {
+      if (!placement) return [id, null];
+      const supports = placement.contacts.map(({piece, x, y, z, share}) => ({id: piece.id, x, y, z, share}));
+      const main = supports.reduce((best, support) => support.share > best.share ? support : best);
+      return [id, {id: main.id, y: placement.y, z: placement.z, width: placement.width, supports}];
+    }));
+    return {...result, total, poses, twist, maxTwist, loadTargets, tipped, fallen: fallenCount, acceleration, workshop: table ? "table" : "bridge"};
   }
 
   function bridgeTwist(pieces, loads, nails, contacts, components) {
@@ -668,6 +715,123 @@
     return result;
   }
 
+  function weightBands(pieces, x) {
+    const bands = [];
+    function addBand(piece, first, second) {
+      const [a, b] = first[2] <= second[2] ? [first, second] : [second, first];
+      if (b[2] - a[2] > 1e-8) bands.push({piece, left: a[2], right: b[2], a: a[1], b: b[1]});
+    }
+    function cut(piece, points) {
+      if (!points.some(v => v[0] >= x) || !points.some(v => v[0] <= x)) return;
+      const hits = [];
+      points.forEach((a, i) => {
+        const b = points[(i + 1) % points.length];
+        if (a[0] === x) {
+          hits.push(a);
+          if (b[0] === x) addBand(piece, a, b);
+        } else if ((a[0] < x && b[0] > x) || (a[0] > x && b[0] < x)) {
+          hits.push(add(a, mul(sub(b, a), (x - a[0]) / (b[0] - a[0]))));
+        }
+      });
+      if (hits.length === 2) addBand(piece, ...hits);
+    }
+    for (const piece of pieces) {
+      if (piece.stl) {
+        const {vertices, bounds} = stlGeometry(piece);
+        if (x < bounds[0] || x > bounds[1]) continue;
+        for (let i = 0; i < vertices.length; i += 3) {
+          const a = vertices[i];
+          const b = vertices[i + 1];
+          const c = vertices[i + 2];
+          if (x < Math.min(a[0], b[0], c[0]) || x > Math.max(a[0], b[0], c[0])) continue;
+          cut(piece, [a, b, c]);
+        }
+      } else {
+        const {vertices, faces} = mesh(piece);
+        const [lo, hi] = extent(vertices, [1, 0, 0]);
+        if (x < lo || x > hi) continue;
+        faces.forEach(face => cut(piece, face.map(i => vertices[i])));
+      }
+    }
+    return bands;
+  }
+
+  function weightPlacement(pieces, load) {
+    if (load.footprint === "compact") {
+      const top = topAt(pieces, load.x, load.z);
+      return top && {y: top.y, z: load.z, contacts: [{...top, x: load.x, z: load.z, share: 1}]};
+    }
+    let x = load.x;
+    let bands = weightBands(pieces, x);
+    // The plate can reach a nearby board when its centre falls in a narrow deck gap.
+    for (const offset of [-.16, .16]) {
+      if (bands.length) break;
+      x = load.x + offset;
+      bands = weightBands(pieces, x);
+    }
+    if (!bands.length) return null;
+    let left = Infinity;
+    let right = -Infinity;
+    let y = -Infinity;
+    for (const band of bands) {
+      left = Math.min(left, band.left);
+      right = Math.max(right, band.right);
+      y = Math.max(y, band.a, band.b);
+    }
+    const level = y - fromMillimetres(.5);
+    const events = new Map();
+    function event(position) {
+      if (!events.has(position)) events.set(position, {start: [], end: []});
+      return events.get(position);
+    }
+    for (const band of bands) {
+      if (Math.max(band.a, band.b) < level) continue;
+      const z = band.a === band.b ? band.left : band.left + (band.right - band.left) * (level - band.a) / (band.b - band.a);
+      const start = band.a < level ? z : band.left;
+      const end = band.b < level ? z : band.right;
+      if (end - start <= 1e-8) continue;
+      event(start).start.push(band);
+      event(end).end.push(band);
+    }
+    const divisions = 8;
+    for (let i = 1; i < divisions; i++) event(left + (right - left) * i / divisions);
+    const active = new Set();
+    const contributions = new Map();
+    const edges = [...events.keys()].sort((a, b) => a - b);
+    let widthInContact = 0;
+    for (let i = 0; i < edges.length - 1; i++) {
+      const boundary = edges[i];
+      events.get(boundary).end.forEach(band => active.delete(band));
+      events.get(boundary).start.forEach(band => active.add(band));
+      const width = edges[i + 1] - boundary;
+      const z = boundary + width / 2;
+      let winner;
+      let top = -Infinity;
+      for (const band of active) {
+        const height = band.a + (band.b - band.a) * (z - band.left) / (band.right - band.left);
+        if (height > top) {
+          winner = band;
+          top = height;
+        }
+      }
+      if (!winner) continue;
+      const column = Math.floor(divisions * (z - left) / (right - left));
+      const key = `${winner.piece.id}:${column}`;
+      const contribution = contributions.get(key) ?? {piece: winner.piece, width: 0, height: 0, moment: 0};
+      contribution.width += width;
+      contribution.height += top * width;
+      contribution.moment += z * width;
+      contributions.set(key, contribution);
+      widthInContact += width;
+    }
+    if (!widthInContact) return null;
+    const contacts = [...contributions.values()].map(contact => ({
+      piece: contact.piece, x, y: contact.height / contact.width,
+      z: contact.moment / contact.width, share: contact.width / widthInContact
+    }));
+    return {y, z: (left + right) / 2, width: right - left, contacts};
+  }
+
   function example() {
     const pieces = [];
     const nails = [];
@@ -704,8 +868,66 @@
     return {pieces, nails, loads: [], next, selected: null};
   }
 
+  function exampleTable() {
+    const design = blank();
+    const legX = 3.5;
+    const legZ = 2.2;
+    const leg = tablePresets.beam;
+    const apron = {...leg, name: "Apron rail", h: .55, w: .44, y: leg.l - .55 / 2, rz: 0, color: "#ae7547"};
+    function addPiece(kind, settings) {
+      const piece = {...tablePresets[kind], ...settings, kind, id: design.next++};
+      design.pieces.push(piece);
+      return piece;
+    }
+    function nailTo(piece, candidates) {
+      for (const other of candidates) {
+        if (touching(other, piece)) design.nails.push({a: other.id, b: piece.id, count: 4});
+      }
+    }
+    const legs = [-legX, legX].flatMap(x => [-legZ, legZ]
+      .map(z => addPiece("beam", {x, y: leg.l / 2, z})));
+    const rails = [
+      ...[-legZ, legZ].map(z => addPiece("beam", {...apron, x: 0, z, l: 2 * legX - leg.h})),
+      ...[-legX, legX].map(x => addPiece("beam", {...apron, x, z: 0, l: 2 * legZ - leg.w, ry: 90}))
+    ];
+    rails.forEach(rail => nailTo(rail, legs));
+    for (const [i, color] of ["#d69e65", "#dfad76", "#dba36a", "#d39b62"].entries()) {
+      const board = addPiece("deck", {name: "Tabletop board", x: (i - 1.5) * 2, y: leg.l + .18, z: 0,
+        l: tablePresets.deck.w, w: 2, h: .36, ry: 90, color});
+      nailTo(board, rails);
+    }
+    return design;
+  }
+
   function blank() {
     return {pieces: [], nails: [], loads: [], next: 1, selected: null};
+  }
+
+  function structureBounds(pieces) {
+    if (!pieces.length) return null;
+    const low = [Infinity, Infinity, Infinity];
+    const high = [-Infinity, -Infinity, -Infinity];
+    for (const piece of pieces) {
+      const {vertices} = piece.stl ? stlGeometry(piece) : mesh(piece);
+      for (const point of vertices) for (let i = 0; i < 3; i++) {
+        low[i] = Math.min(low[i], point[i]);
+        high[i] = Math.max(high[i], point[i]);
+      }
+    }
+    return {low, high, pivot: [(low[0] + high[0]) / 2, low[1], (low[2] + high[2]) / 2]};
+  }
+
+  function scaleStructure(state, pivot, factor) {
+    const scale = (value, axis) => pivot[axis] + (value - pivot[axis]) * factor;
+    const position = body => ({x: scale(body.x, 0), z: scale(body.z, 2),
+      ...(Number.isFinite(body.y) ? {y: scale(body.y, 1)} : {})});
+    return {
+      ...state,
+      pieces: state.pieces.map(piece => ({...piece, ...position(piece), l: piece.l * factor, w: piece.w * factor, h: piece.h * factor})),
+      loads: state.loads.map(load => ({
+        ...load, ...position(load), ...(Number.isFinite(load.width) ? {width: load.width * factor} : {})
+      }))
+    };
   }
 
   function connectedComponents(pieces, joints, contacts) {
@@ -749,6 +971,16 @@
       const s = clamp(dot(sub(target, center), axes[0]), -piece.l / 2, piece.l / 2);
       return [{bank: bank.id, s}];
     });
+  }
+
+  function floorBearings(piece) {
+    const vertices = piece.stl ? stlGeometry(piece).vertices : mesh(piece).vertices;
+    const lowest = vertices.reduce((min, point) => Math.min(min, point[1]), Infinity);
+    const axis = basis(piece)[0];
+    const center = [piece.x, piece.y, piece.z];
+    const local = vertices.filter(point => point[1] <= lowest + .02).map(point => dot(sub(point, center), axis));
+    return [...new Set([Math.min(...local), Math.max(...local)])]
+      .map(s => ({bank: tableFloor.id, s: clamp(s, -piece.l / 2, piece.l / 2)}));
   }
 
   function solve(edges, fixed, force) {
@@ -797,26 +1029,28 @@
     return output;
   }
 
-  function analyze(state) {
+  function analyze(state, contacts, table) {
     const byId = new Map(state.pieces.map(p => [p.id, p]));
-    const contacts = new Map(state.pieces.map(p => [p.id, supportContacts(p)]));
     const joints = state.nails.filter(j => byId.has(j.a) && byId.has(j.b) && touching(byId.get(j.a), byId.get(j.b)));
     const components = connectedComponents(state.pieces, joints, contacts);
-    const loadNodes = state.loads.map(load => ({...load, target: topAt(state.pieces, load.x, load.z)}));
+    const loadNodes = state.loads.map(load => ({...load, target: load.wide
+      ? {...load.target, piece: byId.get(load.target.piece.id)}
+      : topAt(state.pieces, load.x, load.z)}));
     const total = state.loads.reduce((sum, load) => sum + load.mass, 0);
-    const unsupported = loadNodes.find(load => !load.target || components.get(load.target.piece.id).banks.size !== 2);
+    const supported = piece => components.get(piece.id).banks.size >= (table ? 1 : 2);
+    const unsupported = loadNodes.find(load => !load.target || !supported(load.target.piece));
     if (unsupported) {
-      const cause = unsupported.target?.piece.stl
+      const cause = table ? "A loaded piece has no nailed path to the floor." : unsupported.target?.piece.stl
         ? `${bearingRequirement} In Build, select the STL and choose Fit across supports.`
         : unsupported.target ? `A loaded piece has no nailed path to both supports. ${bearingRequirement}` : "A weight is hanging over an empty part of the span.";
       return {passed: false, cause,
         total, limit: 0, peak: 0, sag: 0, movement: {}, critical: unsupported.target?.piece.id};
     }
 
-    const participating = state.pieces.filter(p => components.get(p.id).banks.size === 2);
+    const participating = state.pieces.filter(supported);
     const worldSpans = {};
     const points = new Map(participating.map(p => {
-      if (!isStlBridge(p)) return [p.id, [-p.l / 2, p.l / 2]];
+      if (table || !isStlBridge(p)) return [p.id, [-p.l / 2, p.l / 2]];
       const [lo, hi] = stlGeometry(p).bounds;
       const span = {start: lo - p.x, end: hi - p.x, length: hi - lo};
       worldSpans[p.id] = span;
@@ -917,7 +1151,7 @@
     nodes.forEach((list, id) => { movement[id] = list.map(({s, index}) => ({s, y: displacement[index + 1]})); });
     const sag = Math.max(0, ...Object.values(movement).flatMap(samples => samples.map(sample => -sample.y)));
     let peak = sag / .32;
-    let cause = "The bridge bends too far under this load.";
+    let cause = table ? "The table bends too far under this load." : "The bridge bends too far under this load.";
     let critical = loadNodes[0]?.target.piece.id;
     let failedJoint;
     for (const edge of edges) {
@@ -945,5 +1179,5 @@
     return {passed: peak <= 1, total, peak, movement, worldSpans, critical, failedJoint, cause, sag: sag * metresPerUnit};
   }
 
-  window.BridgeModel = {add, sub, mul, dot, cross, length, unit, clamp, presets, shapes, banks, waterLevel, gravity, pine, pineMass, metresPerUnit, toMillimetres, fromMillimetres, millimetres, gapSpan, minimumBearing, sawKerf, minLength, splitPiece, cutSection, timberProfile, worldPoint, basis, mesh, stlGeometry, isStlBridge, fitStlBridge, stlFitLength, touching, bottom, twistAngle, jointPoint, topAt, surfaceAt, example, blank, simulate};
+  window.BridgeModel = {add, sub, mul, dot, cross, length, unit, clamp, presets, tablePresets, shapes, banks, tableFloor, waterLevel, gravity, pine, pineMass, metresPerUnit, toMillimetres, fromMillimetres, millimetres, gapSpan, minimumBearing, sawKerf, minLength, splitPiece, cutSection, timberProfile, worldPoint, basis, mesh, stlGeometry, isStlBridge, fitStlBridge, stlFitLength, touching, bottom, twistAngle, jointPoint, topAt, surfaceAt, weightPlacement, structureBounds, scaleStructure, example, exampleTable, blank, simulate};
 })();

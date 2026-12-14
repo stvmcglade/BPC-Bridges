@@ -7,6 +7,15 @@
   const views = {iso, side: {yaw: 0, pitch: 0}, top: {yaw: 0, pitch: Math.PI / 2}};
   const average = points => mul(points.reduce(add, [0, 0, 0]), 1 / points.length);
   const progress = (time, start, end) => clamp((time - start) / (end - start), 0, 1);
+  const bridgeOrigin = [0, -.22, 0];
+  const tableOrigin = [0, 2.45, 0];
+  const quakeDuration = 3400;
+
+  function groundMotion(acceleration, elapsed) {
+    const t = progress(elapsed, 250, quakeDuration);
+    const distance = acceleration * 1.3 * Math.sin(Math.PI * t) * (Math.sin(t * 10 * Math.PI) + .2 * Math.sin(t * 23 * Math.PI));
+    return [distance, 0, distance * .38];
+  }
 
   function rotateAround(point, pivot, axis, angle) {
     if (!angle) return point;
@@ -115,9 +124,9 @@
     ctx.restore();
   }
 
-  function thumbnail(canvas, kind) {
+  function thumbnail(canvas, kind, presets = M.presets) {
     const ctx = canvas.getContext("2d");
-    const info = M.presets[kind];
+    const info = presets[kind];
     const piece = info
       ? {...cube(0, 0, 0, 2.6, kind === "deck" ? .25 : kind === "gusset" ? 1.35 : .52, kind === "deck" ? 1.24 : .6), shape: info.shape, rz: kind === "brace" ? 22 : 0, ry: 8}
       : cube(0, 0, 0, 1.58, .72, 1.58);
@@ -166,6 +175,7 @@
       this.faces = [];
       this.pending = false;
       this.previousResult = null;
+      this.origin = bridgeOrigin;
       this.start = 0;
       if (!manual) {
         this.reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -209,7 +219,7 @@
     fit(piece = null) {
       const currentScale = this.scale / this.camera.zoom;
       this.camera.zoom = piece ? clamp(Math.min(this.width, this.height) * .47 / (Math.max(piece.l, piece.h, piece.w) * currentScale), .68, 2.65) : 1;
-      const center = piece ? [piece.x, piece.y + .22, piece.z] : [0, 0, 0];
+      const center = piece ? sub([piece.x, piece.y, piece.z], this.origin) : [0, 0, 0];
       this.camera.panX = -dot(center, this.right) * currentScale * this.camera.zoom;
       this.camera.panY = dot(center, this.up) * currentScale * this.camera.zoom;
       this.request();
@@ -224,9 +234,11 @@
       const right = [Math.cos(yaw), 0, -Math.sin(yaw)];
       const eye = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
       const up = cross(eye, right);
-      const points = [...M.banks, ...pieces].flatMap(piece => mesh(piece).vertices);
+      const table = this.data().workshop === "table";
+      this.origin = table ? tableOrigin : bridgeOrigin;
+      const points = (table ? (pieces.length ? pieces : [M.tableFloor]) : [...M.banks, ...pieces]).flatMap(piece => mesh(piece).vertices);
       const axes = [right, up].map(axis => {
-        const values = points.map(point => dot(sub(point, [0, -.22, 0]), axis));
+        const values = points.map(point => dot(sub(point, this.origin), axis));
         return [Math.min(...values), Math.max(...values)];
       });
       const scale = Math.min(width * .84 / (axes[0][1] - axes[0][0]), height * .68 / (axes[1][1] - axes[1][0]));
@@ -236,12 +248,12 @@
     }
 
     project(point) {
-      const vector = sub(point, [0, -.22, 0]);
+      const vector = sub(point, this.origin);
       return [this.width * .5 + this.camera.panX + dot(vector, this.right) * this.scale, this.height * .50 + this.camera.panY - dot(vector, this.up) * this.scale, dot(vector, this.eye)];
     }
 
     ray(x, y) {
-      return add([0, -.22, 0], add(mul(this.right, (x - this.width * .5 - this.camera.panX) / this.scale), mul(this.up, (this.height * .5 + this.camera.panY - y) / this.scale)));
+      return add(this.origin, add(mul(this.right, (x - this.width * .5 - this.camera.panX) / this.scale), mul(this.up, (this.height * .5 + this.camera.panY - y) / this.scale)));
     }
 
     onPlane(x, y, axis, value) {
@@ -284,7 +296,7 @@
       ctx.stroke();
     }
 
-    floor() {
+    floor(table) {
       const ctx = this.ctx;
       const background = ctx.createRadialGradient(this.width * .53, this.height * .44, 0, this.width * .54, this.height * .50, Math.max(this.width, this.height) * .67);
       background.addColorStop(0, "#284b40");
@@ -296,7 +308,7 @@
         for (let y = -9; y <= 9; y++) this.line([-16, y, 0], [16, y, 0], "#9fbdb021");
         return;
       }
-      const level = -1.77;
+      const level = table ? -.25 : -1.77;
       const floor = [[-39, level, -39], [-39, level, 39], [39, level, 39], [39, level, -39]].map(v => this.project(v));
       polygon(ctx, floor);
       ctx.fillStyle = "#a2c7a309";
@@ -306,6 +318,7 @@
         this.line([i, level, -30], [i, level, 30], color);
         this.line([-30, level, i], [30, level, i], color);
       }
+      if (table) return;
       const edge = M.gapSpan / 2;
       const water = [[-edge, M.waterLevel, -2.42], [-edge, M.waterLevel, 2.42], [edge, M.waterLevel, 2.42], [edge, M.waterLevel, -2.42]];
       const projected = water.map(v => this.project(v));
@@ -336,17 +349,18 @@
       return clamp(y * magnification, -1.3, .5);
     }
 
-    testMotion(piece, result, elapsed) {
+    testMotion(piece, result, elapsed, shake = [0, 0, 0]) {
       if (!result) return null;
       const pose = result.poses[piece.id];
       const fallTime = pose?.drop ? clamp(Math.sqrt(2 * Math.abs(pose.drop) * M.metresPerUnit / M.gravity) * 1000, 150, 1000) : 0;
       const fallTimeFraction = fallTime ? progress(elapsed, 0, fallTime) : 1;
       const drop = (pose?.drop || 0) * fallTimeFraction ** 2;
-      const tipStart = Math.max(140, fallTime);
+      const table = result.workshop === "table";
+      const tipStart = Math.max(result.acceleration ? 850 : 140, fallTime);
       const tip = pose?.angle ? progress(elapsed, tipStart, tipStart + 820) : 0;
       const tilt = (pose?.angle || 0) * tip ** 2;
       const sinking = pose?.lost || false;
-      const opacity = !sinking ? 1 : 1 - progress(pose.angle ? tip : fallTimeFraction, .73, 1);
+      const opacity = !sinking || (table && pose?.angle) ? 1 : 1 - progress(pose.angle ? tip : fallTimeFraction, .73, 1);
       const flex = 1 - (1 - progress(elapsed, 300, 1050)) ** 3;
       const values = result.movement[piece.id];
       const profile = result.twist[piece.id];
@@ -363,13 +377,14 @@
           let moved = [point[0], point[1] + drop, point[2]];
           if (pose?.angle) {
             moved = rotateAround(moved, pose.pivot, pose.axis, tilt);
-            moved[1] -= 1.65 * progress(tip, .65, 1) ** 2;
-            return moved;
+            if (!table) moved[1] -= 1.65 * progress(tip, .65, 1) ** 2;
+            return add(moved, shake);
           }
           const roll = M.twistAngle(profile, spansWater ? spanOrigin + s : point[0]);
           if (roll) moved = rotateAround(moved, [moved[0], .26, profile.centerZ], [1, 0, 0], clamp(roll * 16, -.34, .34) * flex);
+          if (pose?.rockPivot) moved = rotateAround(moved, pose.rockPivot, [0, 0, 1], -shake[0] * .075);
           moved[1] += this.displacement(values, s, magnification) * flex;
-          return moved;
+          return add(moved, shake);
         }
       };
     }
@@ -471,9 +486,31 @@
       const size = .57 + scale * .11;
       const height = .23 + scale * .042;
       const color = load.mass <= 5 ? "#8caa96" : load.mass <= 10 ? "#819aa7" : "#aa92b5";
-      this.collect(cube(load.x, y + height / 2, load.z, size, height, size), {color, load, ...extra});
+      this.collect(cube(load.x, y + height / 2, load.z, size, height, load.width ?? size), {color, load, ...extra});
       this.collect(cube(load.x, y + height + .057, load.z, size * .47, .114, .16), {color: "#455b57", load, ...extra});
       return height;
+    }
+
+    weightMotion(load, placement, motions) {
+      const main = motions.get(placement?.id);
+      if (!main) return null;
+      const contactMotion = (motion, point, x) => motion.transform(point, motion.spanOrigin === undefined ? undefined : x - motion.spanOrigin);
+      const supports = placement.width && placement.supports?.filter(contact => motions.has(contact.id) && !motions.get(contact.id).sinking);
+      if (supports?.length > 1) {
+        const left = supports.reduce((a, b) => a.z < b.z ? a : b);
+        const right = supports.reduce((a, b) => a.z > b.z ? a : b);
+        if (right.z - left.z > .02) {
+          const a = [left.x, left.y, left.z];
+          const b = [right.x, right.y, right.z];
+          const movedA = contactMotion(motions.get(left.id), a, left.x);
+          const movedB = contactMotion(motions.get(right.id), b, right.x);
+          const ratio = clamp((load.z - left.z) / (right.z - left.z), 0, 1);
+          const delta = add(mul(sub(movedA, a), 1 - ratio), mul(sub(movedB, b), ratio));
+          const angle = Math.atan2(b[1] - a[1], b[2] - a[2]) - Math.atan2(movedB[1] - movedA[1], movedB[2] - movedA[2]);
+          return point => add(rotateAround(point, [load.x, placement.y, load.z], [1, 0, 0], angle), delta);
+        }
+      }
+      return point => contactMotion(main, point, load.x);
     }
 
     dimension(label = `${M.millimetres(M.gapSpan)} mm gap`) {
@@ -515,6 +552,11 @@
       this.liftCenter = null;
       this.rotateCenter = null;
       const p = data.held?.piece ?? data.pieces.find(piece => piece.id === data.selected);
+      this.scaleHandle = null;
+      if (data.scaling) {
+        this.structureScaleGuide(data.pieces);
+        return;
+      }
       if (!p || (!data.held?.piece && p.id !== data.selected)) return;
       const ctx = this.ctx;
       const geometry = mesh(p);
@@ -597,6 +639,44 @@
       }
     }
 
+    structureScaleGuide(pieces) {
+      const bounds = M.structureBounds(pieces);
+      if (!bounds) return;
+      const [a, b] = [bounds.low, bounds.high];
+      const corners = [a[0], b[0]].flatMap(x => [a[1], b[1]].flatMap(y => [a[2], b[2]].map(z => this.project([x, y, z]))));
+      const xs = corners.map(point => point[0]);
+      const ys = corners.map(point => point[1]);
+      const left = clamp(Math.min(...xs) - 9, 6, this.width - 30);
+      const right = clamp(Math.max(...xs) + 9, left + 15, this.width - 11);
+      const top = clamp(Math.min(...ys) - 9, 11, this.height - 26);
+      const bottom = clamp(Math.max(...ys) + 9, top + 15, this.height - 8);
+      this.scaleHandle = {x: right, y: top, pivot: bounds.pivot};
+      const ctx = this.ctx;
+      ctx.save();
+      ctx.strokeStyle = "#d9ef9e";
+      ctx.lineWidth = 1.3;
+      ctx.setLineDash([5, 5]);
+      ctx.strokeRect(left, top, right - left, bottom - top);
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#d9ef9e";
+      ctx.beginPath();
+      ctx.roundRect(right - 10, top - 10, 20, 20, 4);
+      ctx.fill();
+      ctx.strokeStyle = "#244139";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(right - 4, top + 4);
+      ctx.lineTo(right + 4, top - 4);
+      ctx.moveTo(right - 4, top);
+      ctx.lineTo(right - 4, top + 4);
+      ctx.lineTo(right, top + 4);
+      ctx.moveTo(right, top - 4);
+      ctx.lineTo(right + 4, top - 4);
+      ctx.lineTo(right + 4, top);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     drawJoints(data, motion) {
       const ctx = this.ctx;
       const pieces = new Map(data.pieces.map(p => [p.id, p]));
@@ -649,15 +729,22 @@
       this.up = cross(this.eye, this.right);
       this.scale = this.baseScale(this.width, this.height) * zoom;
       const data = this.data();
+      const table = data.workshop === "table";
+      this.origin = table ? tableOrigin : bridgeOrigin;
       if (data.result !== this.previousResult) {
         this.start = time;
         this.previousResult = data.result;
       }
       const elapsed = frame?.elapsed ?? (data.result && !this.reducedMotion?.matches ? time - this.start : Infinity);
-      this.floor();
+      const shake = data.result?.acceleration ? groundMotion(data.result.acceleration, elapsed) : [0, 0, 0];
+      this.floor(table);
       this.faces = [];
       const labels = [];
-      M.banks.forEach(bank => {
+      if (table) {
+        const floor = M.tableFloor;
+        this.collect({...floor, x: shake[0], z: shake[2]}, {color: "#627e72", bank: true});
+        this.collect(cube(shake[0], -.30, shake[2], floor.l + .24, .16, floor.w + .24), {color: "#81988a", bank: true});
+      } else M.banks.forEach(bank => {
         this.collect(cube(bank.x, -1.61, bank.z, 2.7, .29, 5.02), {color: "#829180", bank: true});
         this.collect(cube(bank.x, -.87, bank.z, 2.16, 1.37, 4.42), {color: "#aeb39b", bank: true});
         this.collect(cube(bank.x, -.14, bank.z, bank.l, .28, bank.w), {color: "#bac1a5", bank: true});
@@ -668,27 +755,27 @@
       });
       const motion = new Map();
       for (const piece of data.pieces) {
-        const movement = this.testMotion(piece, data.result, elapsed);
+        const movement = this.testMotion(piece, data.result, elapsed, shake);
         if (movement) motion.set(piece.id, movement);
         if (!movement || movement.opacity > 0) this.collect(piece, {piece, color: piece.color, ...movement});
       }
       const stack = new Map();
       data.loads.forEach(load => {
-        const top = data.result ? data.result.loadTargets[load.id] : M.topAt(data.pieces, load.x, load.z);
+        const top = data.result ? data.result.loadTargets[load.id] : M.weightPlacement(data.pieces, load);
+        const shown = {...load, z: top?.z ?? load.z, width: top?.width ?? load.width};
         const movement = motion.get(top?.id);
         const unsupported = data.result && !top;
         const fraction = unsupported ? progress(elapsed, 0, 800) : 0;
         const opacity = movement?.opacity ?? (1 - progress(fraction, .73, 1));
         if (opacity <= 0) return;
-        const key = `${load.x},${load.z}`;
+        const key = `${load.x},${shown.z}`;
         const offset = stack.get(key) || 0;
         const startY = top?.y ?? load.y ?? .5;
-        const y = startY + offset - (unsupported ? Math.max(.25, startY - M.waterLevel + .48) * fraction ** 2 : 0);
-        const station = movement?.spanOrigin === undefined ? undefined : load.x - movement.spanOrigin;
-        const transform = movement && (point => movement.transform(point, station));
-        const height = this.collectWeight(load, y, {transform, opacity, sinking: movement?.sinking || unsupported});
+        const y = startY + offset - (unsupported ? Math.max(.25, startY - (table ? 0 : M.waterLevel) + .48) * fraction ** 2 : 0);
+        const transform = this.weightMotion(shown, top, motion);
+        const height = this.collectWeight(shown, y, {transform, opacity, sinking: movement?.sinking || unsupported});
         stack.set(key, offset + height + .12);
-        const point = [load.x, y + height + .27, load.z];
+        const point = [load.x, y + height + .27, shown.z];
         if (opacity > .65) labels.push({load, point: transform ? transform(point) : point});
       });
       if (data.held?.piece) {
@@ -701,7 +788,7 @@
       this.faces.forEach(face => { face.layer = layer(face); });
       this.faces.sort((a, b) => a.layer - b.layer || a.depth - b.depth).forEach(face => this.paintFace(face, data));
       this.drawJoints(data, motion);
-      this.dimensionBadge = this.dimension(data.spanLabel);
+      this.dimensionBadge = table ? null : this.dimension(data.spanLabel);
       ctx.textAlign = "center";
       for (const label of labels) {
         if (label.bank) {
@@ -723,7 +810,7 @@
         }
       }
       if (!frame) this.selectionGuide(data);
-      if (elapsed < 1820) this.request();
+      if (elapsed < (data.result?.acceleration ? quakeDuration : 1820)) this.request();
     }
   }
 

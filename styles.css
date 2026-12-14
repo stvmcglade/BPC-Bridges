@@ -12,6 +12,11 @@ svg{display:block;width:19px;height:19px;flex:none}
 .brand img{width:43px;height:43px}
 .brand small{display:block;margin-top:4px;color:#566a59;font-size:10px;letter-spacing:1.35px;font-weight:750}
 .header-actions{display:flex;align-items:center;gap:17px}
+.workshop-nav{display:flex;justify-content:center;gap:4px;margin-right:auto}
+.workshop-nav a{display:flex;align-items:center;min-height:35px;padding:0 10px;border-radius:7px;color:var(--muted);font-size:13px;font-weight:700;text-decoration:none;white-space:nowrap}
+.workshop-nav a:hover{background:#edf1e8;color:var(--ink)}
+.workshop-nav a[aria-current=page]{background:#e7efdc;color:var(--forest)}
+.workshop-nav a:focus-visible{outline:2px solid #769b35;outline-offset:2px}
 .subtle,.button,.text-button{display:inline-flex;align-items:center;justify-content:center;gap:8px;font-weight:650;font-size:14px}
 .subtle,.text-button,.icon-button{background:transparent;border:0}
 .subtle{color:#506153;padding:10px 4px}
@@ -74,6 +79,7 @@ h1 span{color:#72904a}
 #scene[data-tool=nail],#scene[data-tool=weight]{cursor:crosshair}
 #scene[data-tool=saw]{cursor:crosshair}
 #scene[data-tool=rotate]{cursor:ew-resize}
+#scene[data-tool=scale]{cursor:nesw-resize}
 #scene[data-tool=lift]{cursor:ns-resize}
 .viewport.drag-over{outline:2px solid #d9ef9e;outline-offset:-2px}
 .tool-dock,.zoom-dock{position:absolute;background:#17332fe8;border:1px solid #59746a;border-radius:10px;padding:4px;display:flex;gap:3px;box-shadow:0 4px 16px #071c194d}
@@ -184,3 +190,5 @@ dialog form#help-close,.dialog-actions{margin-top:17px}
 @media(prefers-reduced-motion:reduce){*,::before,::after{scroll-behavior:auto!important;animation:none!important}}
 @media(max-width:600px){.viewport{min-height:clamp(265px,56vh,360px)}}
 @media(max-width:340px){.brand{font-size:15px}.header-actions{gap:4px}.header .subtle{padding-inline:4px}}
+@media(max-width:710px){.header{height:auto;min-height:73px;flex-wrap:wrap;row-gap:4px;padding-block:10px 7px}.workshop-nav{order:3;flex-basis:100%;justify-content:flex-start}.workshop-nav a{min-height:30px;padding:0 7px}}
+@media(max-width:380px){.steps button,.steps button:last-child{min-width:0;padding-inline:7px;font-size:12px;gap:3px}.steps svg{width:14px}}

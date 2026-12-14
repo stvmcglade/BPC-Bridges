@@ -13,6 +13,8 @@
     minus: '<path d="M5 12h14"/>',
     hammer: '<path d="m14 6 4 4 2-2-4-4a3.3 3.3 0 0 0-4.7 0L9 6.3m0 0 5 5M9 6.3 6.5 8.8l2.2 2.3-5.5 5.6a1.6 1.6 0 0 0 2.2 2.2l5.6-5.5 2.3 2.2 2.5-2.5-1.8-1.8M14 6l-2 2"/>',
     weight: '<path d="M9 7a3 3 0 1 1 6 0m-8 0h10l3 13H4z"/><path d="M12 11v5m-2-2h4"/>',
+    shake: '<path d="M2 12h4l2-7 4 14 3-14 3 7h4"/>',
+    scale: '<path d="M14 4h6v6m0-6-7 7M4 14v6h6m-6 0 7-7"/>',
     layers: '<path d="m12 3 9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5"/>',
     nail: '<path d="m14 6 4 4m-2-2L6 18l-2 2 .5-2.5L15 7m0 0 1.5-1.5a1.3 1.3 0 0 1 1.8 1.8L17 9"/>',
     refresh: '<path d="M20 7v5h-5M19.6 12A8 8 0 1 0 17 18"/>',
@@ -40,14 +42,18 @@
   const icon = name => `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${icons[name]}</svg>`;
   $$("[data-icon]").forEach(node => { node.innerHTML = icon(node.dataset.icon); });
 
-  const storageKey = "bridge-workshop-design-v1";
+  const table = new URLSearchParams(window.location.search).get("workshop") === "table";
+  const workshop = table ? "table" : "bridge";
+  const presets = table ? M.tablePresets : M.presets;
+  const stagingX = table ? -5.6 : M.banks[0].x;
+  const storageKey = `${workshop}-workshop-design-v1`;
   const canvas = $("#scene");
   const viewport = $("#viewport");
   const dragHelper = $("#drag-helper");
   const inspector = $("#inspector-body");
   const fieldLimits = {
-    l: [M.minLength, 15], h: [.002, 2.5], w: [.002, 4.8],
-    x: [-10, 10], y: [-.1, 6], z: [-5, 5],
+    l: [M.minLength, 15], h: [.002, 2.5], w: [.002, table ? 11 : 4.8],
+    x: [-10, 10], y: [-.1, table ? 12 : 6], z: table ? [-7, 7] : [-5, 5],
     rz: [-180, 180], ry: [-180, 180], rx: [-180, 180]
   };
   const dimensions = ["l", "w", "h"];
@@ -64,6 +70,9 @@
   let selectedLoad = null;
   let testTarget = null;
   let weight = 5;
+  let weightFootprint = "wide";
+  let acceleration = .45;
+  let resizePercent = 100;
   let loadX = 0;
   let loadZ = 0;
   let result = null;
@@ -85,23 +94,42 @@
   let stlRead = 0;
   const weightLimits = [.01, 2500];
 
+  if (table) {
+    document.title = "Table Workshop";
+    $("#workshop-brand").textContent = document.title;
+    $("#bridge-workshop-link").removeAttribute("aria-current");
+    $("#table-workshop-link").setAttribute("aria-current", "page");
+    $("#page-title").firstChild.textContent = "Build a table";
+    $("#workshop-intro").textContent = "Build a timber table and test it under weight and simulated shaking.";
+    $("#challenge-title").textContent = "The table challenge";
+    $("#challenge-description").textContent = "Build a stable table. Compare how leg spacing and bracing affect its response to shaking.";
+    canvas.setAttribute("aria-label", "Interactive 3D table workspace with a shake platform");
+    $("#quake-mode").hidden = false;
+    $("#earthquake-help").hidden = false;
+    $("#load-example").lastChild.textContent = " Load example table";
+    $("#stl-fit-option").hidden = true;
+  }
+
   const scene = new Scene(canvas, () => {
-    const scope = mode === "test" ? testScope() : {...state, loads: []};
+    const scope = mode === "build" ? {...(dragging?.resized ?? state), loads: []} : testScope();
     return {
+      workshop,
       pieces: scope.pieces.filter(piece => piece.id !== (dragging?.far ? dragging.moving?.id : null)),
       nails: scope.nails,
       loads: scope.loads.filter(load => load.id !== (dragging?.far ? dragging.movingLoad?.id : null)),
       selected: mode === "build" ? state.selected : null, pin: anchor, selectedLoad, result,
       held: dragging?.preview, cutDistance: tool === "saw" ? cutDistance : null,
-      showHandles: mode === "build" && (tool === "select" || tool === "rotate"), rotating: tool === "rotate"
+      showHandles: mode === "build" && (tool === "select" || tool === "rotate"), rotating: tool === "rotate",
+      scaling: mode === "build" && tool === "scale"
     };
   });
 
   function testScope() {
+    if (table) return {workshop, pieces: state.pieces, nails: state.nails, loads: state.loads};
     const model = state.pieces.find(piece => piece.id === testTarget && M.isStlBridge(piece));
     const loads = state.loads.filter(load => (load.testTarget ?? null) === (model?.id ?? null) ||
       (model && state.pieces.length === 1 && load.testTarget == null));
-    return model ? {pieces: [model], nails: [], loads} : {pieces: state.pieces, nails: state.nails, loads};
+    return model ? {workshop, pieces: [model], nails: [], loads} : {workshop, pieces: state.pieces, nails: state.nails, loads};
   }
 
   function restore() {
@@ -111,7 +139,7 @@
     } catch {
       // The workshop can run with storage disabled.
     }
-    return M.example();
+    return table ? M.blank() : M.example();
   }
 
   function save() {
@@ -161,7 +189,7 @@
   }
 
   function buildPalette() {
-    $("#materials").innerHTML = Object.entries(M.presets).map(([kind, p]) => `
+    $("#materials").innerHTML = Object.entries(presets).map(([kind, p]) => `
       <button class="material" type="button" data-kind="${kind}">
         <span class="material-art"><canvas width="94" height="82" data-art="${kind}" aria-hidden="true"></canvas></span>
         <span><strong>${p.name}</strong><small>${p.description}</small></span>
@@ -173,17 +201,17 @@
         <span><strong>${mass} kg weight</strong><small>${["Light load", "Medium load", "Heavy load", "High load"][index]}</small></span>
         <span class="material-plus">${icon("plus")}</span>
       </button>`).join("");
-    $$("[data-art]").forEach(el => thumbnail(el, el.dataset.art));
+    $$("[data-art]").forEach(el => thumbnail(el, el.dataset.art, presets));
   }
 
   function setMode(next) {
     mode = next;
-    if (next === "test") {
+    if (!table && next === "test") {
       const piece = state.pieces.find(piece => piece.id === state.selected);
       if (M.isStlBridge(piece)) testTarget = piece.id;
       else if (piece || !state.pieces.some(piece => piece.id === testTarget && M.isStlBridge(piece))) testTarget = null;
     }
-    tool = next === "test" ? "weight" : "select";
+    tool = next === "build" ? "select" : "weight";
     anchor = null;
     selectedLoad = null;
     result = null;
@@ -197,6 +225,7 @@
     cutDistance = null;
     anchor = null;
     selectedLoad = null;
+    resizePercent = 100;
     render();
   }
 
@@ -205,16 +234,18 @@
   }
 
   function render(keepInspector = false) {
-    const testing = mode === "test";
+    const testing = mode !== "build";
+    const shaking = mode === "quake";
     $("#build-mode").setAttribute("aria-pressed", !testing);
-    $("#test-mode").setAttribute("aria-pressed", testing);
+    $("#test-mode").setAttribute("aria-pressed", mode === "test");
+    $("#quake-mode").setAttribute("aria-pressed", shaking);
     $("#build-supplies").hidden = testing;
     $("#test-supplies").hidden = !testing;
     $("#material-title").textContent = testing ? "Test weights" : "Materials";
-    $("#material-subtitle").textContent = testing ? "Drag weights onto the bridge" : "Radiata pine · Drag to build";
-    $("#inspect-title").textContent = testing ? "Load test" : "Piece settings";
-    $("#inspect-subtitle").textContent = testing ? "Measure what your design holds" : "Edit the selected piece";
-    $("#inspect-icon").innerHTML = icon(testing ? "weight" : "sliders");
+    $("#material-subtitle").textContent = testing ? `Drag weights onto the ${workshop}` : "Radiata pine · Drag to build";
+    $("#inspect-title").textContent = shaking ? "Earthquake test" : testing ? "Load test" : "Piece settings";
+    $("#inspect-subtitle").textContent = shaking ? "Test how your table handles shaking" : testing ? "Measure what your design holds" : "Edit the selected piece";
+    $("#inspect-icon").innerHTML = icon(shaking ? "shake" : testing ? "weight" : "sliders");
     $("#nail-tool").setAttribute("aria-pressed", tool === "nail");
     const select = $("#select-tool");
     select.setAttribute("aria-label", testing ? "Place or move weights" : "Select and move");
@@ -224,6 +255,9 @@
     $("#lift-tool").setAttribute("aria-pressed", tool === "lift");
     $("#cut-tool").hidden = testing;
     $("#cut-tool").setAttribute("aria-pressed", tool === "saw");
+    $("#scale-tool").hidden = testing;
+    $("#scale-tool").disabled = !state.pieces.length;
+    $("#scale-tool").setAttribute("aria-pressed", tool === "scale");
     $("#snap-control").hidden = testing;
     $("#orbit-tool").setAttribute("aria-pressed", tool === "orbit");
     $("#undo").disabled = !history.length;
@@ -234,7 +268,8 @@
     $("#counts").textContent = `${pieces.length} ${pieces.length === 1 ? "piece" : "pieces"} · ${pairCount} ${pairCount === 1 ? "nail" : "nails"}`;
     const hint = tool === "nail"
       ? anchor ? "Click a touching piece to add a nail" : "Click the first piece to nail"
-      : tool === "weight" ? "Drag weights onto the deck or click to place"
+      : tool === "weight" ? "Drag a weight onto your design or click to place"
+      : tool === "scale" ? "Drag the corner handle to resize the structure"
       : tool === "saw" ? "Click a piece to mark a crosscut"
       : tool === "rotate" ? "Drag left or right to rotate · Shift snaps to 45°"
       : tool === "lift" ? "Drag a piece up or down"
@@ -243,7 +278,7 @@
     canvas.dataset.tool = tool;
     if (!keepInspector) {
       inspector.innerHTML = testing ? testInspector() : buildInspector();
-      inspector.querySelectorAll("[data-art]").forEach(el => thumbnail(el, el.dataset.art));
+      inspector.querySelectorAll("[data-art]").forEach(el => thumbnail(el, el.dataset.art, presets));
     }
     updateViews();
     scene.request();
@@ -264,6 +299,21 @@
   function dimensionLimits(piece, key) {
     if (piece.stlBridge && dimensions.includes(key)) return [.002, 15];
     return piece.stl && dimensions.includes(key) ? [.002, fieldLimits[key][1]] : fieldLimits[key];
+  }
+
+  function resizeLimits() {
+    const sizes = state.pieces.flatMap(piece => dimensions.map(key => [piece[key], dimensionLimits(piece, key)]));
+    return [
+      Math.min(1, Math.max(.05, ...sizes.map(([size, limits]) => limits[0] / size))),
+      Math.max(1, Math.min(4, ...sizes.map(([size, limits]) => limits[1] / size)))
+    ];
+  }
+
+  function applyResize(resized, factor, before) {
+    if (!resized || Math.abs(factor - 1) < .0001) return;
+    resizePercent = 100;
+    edit(() => { state = resized; }, before);
+    announce(`Structure resized to ${Math.round(factor * 100)}%.`);
   }
 
   function importedTriangles() {
@@ -373,6 +423,12 @@
   }
 
   function buildInspector() {
+    if (tool === "scale" && state.pieces.length) {
+      const range = resizeLimits().map(value => value * 100);
+      return `<p class="simulation-note">Drag the corner handle or enter a percentage.</p>
+        ${numberField("structure-scale", "Structure size", resizePercent, "%", range, .1)}
+        <div class="inspector-actions"><button type="button" class="button primary" data-action="scale-structure">${icon("scale")} Apply scale</button></div>`;
+    }
     const p = state.pieces.find(p => p.id === state.selected);
     const selectList = state.pieces.length ? `
       <details class="piece-list" ${listOpen || !p ? "open" : ""}>
@@ -381,7 +437,7 @@
       </details>` : "";
     const measurements = `<button class="text-button measurements-link" type="button" data-action="measure">${icon("ruler")} Measurements</button>`;
     const paste = `<button class="button outline" type="button" data-action="paste" ${copiedPiece ? "" : "disabled"}>${icon("paste")} Paste</button>`;
-    if (!p) return `<p class="empty">${state.pieces.length ? "Select a wood piece in the 3D view to change its shape, size, and position." : "Add a timber beam or board to start your bridge."}</p><div class="inspector-actions">
+    if (!p) return `<p class="empty">${state.pieces.length ? "Select a wood piece in the 3D view to change its shape, size, and position." : `Add timber to start your ${workshop}.`}</p><div class="inspector-actions">
       ${paste}
     </div>${measurements}${selectList}`;
     const cut = tool === "saw" ? `<div class="cut-controls">
@@ -419,7 +475,8 @@
         ${numberField("w", "Width", p.w, "mm", dimensionLimits(p, "w"))}
         ${numberField("h", "Height", p.h, "mm", dimensionLimits(p, "h"))}
       </div>
-      ${p.stl ? `<label class="stl-lock"><input type="checkbox" data-field="lock-size" ${p.lockSize !== false ? "checked" : ""}> Keep proportions</label>
+      ${p.stl ? `<label class="stl-lock"><input type="checkbox" data-field="lock-size" ${p.lockSize !== false ? "checked" : ""}> Keep proportions</label>` : ""}
+      ${p.stl && !table ? `
         <button class="text-button" type="button" data-action="fit-stl">${icon("ruler")} Fit across supports</button>
         <p class="simulation-note">Fits a complete bridge to the ${gapLabel} gap with 10 mm of bearing on each end.</p>` : ""}
       <span class="field-heading">POSITION</span>
@@ -451,13 +508,17 @@
 
   function testInspector() {
     const {pieces, loads} = testScope();
-    const importedBridges = state.pieces.filter(M.isStlBridge);
+    const importedBridges = table ? [] : state.pieces.filter(M.isStlBridge);
     const isolated = pieces.length === 1 && pieces[0].id === testTarget;
     const total = Math.round(loads.reduce((sum, load) => sum + load.mass, 0) * 100) / 100;
     const current = loads.find(load => load.id === selectedLoad);
+    const footprint = current ? current.footprint ?? "wide" : weightFootprint;
+    const shaking = mode === "quake";
+    const reportName = `${workshop}-${shaking ? "earthquake" : "load-test"}`;
     const resultPanel = result
       ? `<div class="test-result ${result.passed ? "" : "fail"}" role="status">
-          <strong>${result.total ? (result.passed ? `Held ${result.total} kg` : `Failed at ${result.total} kg`) : (result.passed ? "Held under its own weight" : "Failed under its own weight")}</strong>
+          <strong>${result.acceleration ? result.passed ? "Withstood shaking" : "Failed during shaking"
+            : result.total ? (result.passed ? `Held ${result.total} kg` : `Failed at ${result.total} kg`) : (result.passed ? "Held under its own weight" : "Failed under its own weight")}</strong>
           ${!result.passed ? `<p>${result.cause}</p>` : ""}
           ${result.passed && result.sag > 0 ? `<p>Estimated sag ${(result.sag * 1000).toFixed(isolated ? 2 : 1)} mm.</p>` : ""}
           ${result.maxTwist >= .0001 ? `<p>Estimated twist ${(result.maxTwist * 180 / Math.PI).toFixed(2)}°.</p>` : ""}
@@ -471,35 +532,42 @@
       </select></label>` : ""}
       <div class="test-total"><span>Total applied mass</span><strong>${total} kg</strong><span>${(total * M.gravity).toLocaleString("en-AU", {maximumFractionDigits: 1})} N downward</span></div>
       <div class="test-controls">
+        ${shaking ? `<label><span class="field-label">Shaking intensity</span><select id="quake-intensity">
+          ${[[.2, "Light"], [.45, "Moderate"], [.8, "Strong"]].map(([value, label]) => `<option value="${value}" ${acceleration === value ? "selected" : ""}>${label} · ${value} g</option>`).join("")}
+        </select></label>` : ""}
         <span class="field-heading">${current ? "MOVE SELECTED WEIGHT" : "PLACE BY POSITION"}</span>
         ${current ? "" : numberField("weight-mass", "Weight mass", weight, "kg", weightLimits, .01)}
-        <div class="field-row">
+        <label><span class="field-label">Weight footprint</span><select id="weight-footprint">
+          <option value="wide" ${footprint === "wide" ? "selected" : ""}>Full width</option>
+          <option value="compact" ${footprint === "compact" ? "selected" : ""}>Compact</option>
+        </select></label>
+        ${footprint === "wide" ? numberField("load-x", "X", current?.x ?? loadX, "mm", fieldLimits.x) : `<div class="field-row">
           ${numberField("load-x", "X", current?.x ?? loadX, "mm", fieldLimits.x)}
           ${numberField("load-z", "Z", current?.z ?? loadZ, "mm", fieldLimits.z)}
-        </div>
+        </div>`}
         <button type="button" class="button outline" data-action="place">${icon(current ? "check" : "plus")} ${current ? "Move weight" : `Place ${weight} kg`}</button>
-        <button type="button" class="button primary" data-action="run" ${pieces.length || total ? "" : "disabled"}>${icon("play")} Run load test</button>
+        <button type="button" class="button primary" data-action="run" ${pieces.length || total ? "" : "disabled"}>${icon("play")} ${shaking ? "Run earthquake test" : "Run load test"}</button>
         <button type="button" class="button outline" data-action="clear-all-loads" title="Remove weights from every test target" ${state.loads.length ? "" : "disabled"}>${icon("trash")} Remove all weights</button>
       </div>
       ${resultPanel}
       ${result ? `<div class="export-controls" aria-label="Test exports">
-        <h3>Export load test</h3>
+        <h3>Export ${shaking ? "earthquake test" : "load test"}</h3>
         ${preparedFiles.mp4
           ? `<video controls preload="metadata" aria-label="Load test replay" src="${preparedFiles.mp4}"></video>
-            <a class="button outline" href="${preparedFiles.mp4}" download="bridge-load-test.mp4">${icon("download")} Download MP4 video</a>`
+            <a class="button outline" href="${preparedFiles.mp4}" download="${reportName}.mp4">${icon("download")} Download MP4 video</a>`
           : `<button class="button outline" type="button" data-action="mp4" ${exportBusy ? "disabled" : ""}>${icon("play")} Render MP4 video</button>`}
         <label><span class="field-label">PDF build scale</span><select id="report-scale">
-          ${[[1, "Actual dimensions (1:1)"], ...[2, 4, 10, 20, 25].map(scale => [scale, `1:${scale} · ${M.millimetres(M.gapSpan / scale)} mm gap`])]
+          ${[[1, "Actual dimensions (1:1)"], ...[2, 4, 10, 20, 25].map(scale => [scale, table ? `1:${scale}` : `1:${scale} · ${M.millimetres(M.gapSpan / scale)} mm gap`])]
             .map(([value, title]) => `<option value="${value}" ${reportScale === value ? "selected" : ""}>${title}</option>`).join("")}
         </select></label>
         ${preparedFiles.pdf
-          ? `<a class="button outline" href="${preparedFiles.pdf}" download="bridge-load-test-report.pdf">${icon("download")} Download PDF report</a>`
+          ? `<a class="button outline" href="${preparedFiles.pdf}" download="${reportName}-report.pdf">${icon("download")} Download PDF report</a>`
           : `<button class="button outline" type="button" data-action="pdf" ${exportBusy ? "disabled" : ""}>${icon("download")} Create PDF report</button>`}
         <p id="export-status" class="export-status" role="status" ${exportMessage ? "" : "hidden"}>${exportMessage}</p>
       </div><button type="button" class="text-button" data-action="reset-test">${icon("refresh")} Reset test view</button>` : ""}
-      ${loads.length ? `<ul class="load-list">${loads.map(load => `<li><button type="button" data-load-select="${load.id}" aria-pressed="${selectedLoad === load.id}" title="Select weight">${load.mass} kg · X ${M.millimetres(load.x)}, Z ${M.millimetres(load.z)} mm</button><button type="button" data-load-delete="${load.id}" title="Remove weight" aria-label="Remove ${load.mass} kg weight">${icon("close")}</button></li>`).join("")}</ul>` : ""}
+      ${loads.length ? `<ul class="load-list">${loads.map(load => `<li><button type="button" data-load-select="${load.id}" aria-pressed="${selectedLoad === load.id}" title="Select weight">${load.mass} kg · X ${M.millimetres(load.x)} mm${load.footprint === "compact" ? `, Z ${M.millimetres(load.z)} mm` : " · Full width"}</button><button type="button" data-load-delete="${load.id}" title="Remove weight" aria-label="Remove ${load.mass} kg weight">${icon("close")}</button></li>`).join("")}</ul>` : ""}
       ${loads.length && loads.length < state.loads.length ? `<button type="button" class="text-button" data-action="clear-loads">${icon("trash")} Clear this test’s weights</button>` : ""}
-      <p class="simulation-note">Gravity starts when you run the test. Pine self-weight is included and movement is magnified.</p>
+      <p class="simulation-note">${shaking ? "The platform shakes side to side. The test includes gravity, timber mass and the weights you placed." : "Gravity starts when you run the test. Pine self-weight is included and movement is magnified."}</p>
       ${isolated ? '<p class="simulation-note">The simulation estimates strength from the STL shape and treats it as connected pine.</p>' : ""}`;
   }
 
@@ -512,8 +580,8 @@
       announce("This design is at its limit for STL triangles.");
       return false;
     }
-    const settings = source || M.presets[kind];
-    const place = placement ?? (source ? nextTo(source) : {x: M.banks[0].x, y: 0, z: 1.4});
+    const settings = source || presets[kind];
+    const place = placement ?? (source ? nextTo(source) : {x: stagingX, y: 0, z: 1.4});
     const p = {...settings, ...place, kind, id: state.next};
     if (!source && !placement) {
       p.y = -M.bottom(p);
@@ -673,37 +741,40 @@
     announce(joint ? `Joint reinforced · ${joint.count} nails` : "Pieces nailed together.");
   }
 
-  function positionWeight(x, z, snap = true, moveSelected = true) {
+  function positionWeight(x, z, snap = true, moveSelected = true, requestedFootprint) {
     if (!Number.isFinite(x) || !Number.isFinite(z)) {
       announce("Enter a valid X and Z position.");
       return;
     }
     const exact = [x, z];
     const {pieces, loads} = testScope();
+    const current = moveSelected ? loads.find(load => load.id === selectedLoad) : null;
+    const footprint = requestedFootprint ?? (current ? current.footprint ?? "wide" : weightFootprint);
     if (snap) {
       x = M.fromMillimetres(Math.round(M.toMillimetres(x)));
       z = M.fromMillimetres(Math.round(M.toMillimetres(z)));
-      if (!M.topAt(pieces, x, z)) [x, z] = exact.map(n => Math.round(n * 1000) / 1000);
+      if (!M.weightPlacement(pieces, {x, z, footprint})) [x, z] = exact.map(n => Math.round(n * 1000) / 1000);
     }
-    const top = M.topAt(pieces, x, z);
+    const top = M.weightPlacement(pieces, {x, z, footprint});
     if (!top) {
-      announce("Place the weight on a bridge surface.");
-      return;
+      announce("Place the weight on your design’s surface.");
+      return false;
     }
-    const current = moveSelected ? loads.find(load => load.id === selectedLoad) : null;
     if (!current && loads.length >= maxLoads) {
       announce(`You can place up to ${maxLoads} weights in one test.`);
-      return;
+      return false;
     }
     loadX = x;
-    loadZ = z;
+    loadZ = top.z;
+    const position = {x, z: top.z, y: top.y, width: top.width, footprint};
     edit(() => {
-      if (current) Object.assign(current, {x, z, y: top.y});
+      if (current) Object.assign(current, position);
       else {
         const target = pieces.length === 1 && pieces[0].id === testTarget ? testTarget : null;
-        state.loads.push({id: state.next++, mass: weight, x, z, y: top.y, testTarget: target});
+        state.loads.push({id: state.next++, mass: weight, ...position, testTarget: target});
       }
     });
+    return true;
   }
 
   $("#materials").addEventListener("click", event => {
@@ -719,7 +790,8 @@
   $("#build-mode").onclick = () => { if (mode !== "build") setMode("build"); };
   $("#test-mode").onclick = () => { if (mode !== "test") setMode("test"); };
   $("#nail-tool").onclick = () => setTool(tool === "nail" ? "select" : "nail");
-  $("#select-tool").onclick = () => setTool(mode === "test" ? "weight" : "select");
+  $("#quake-mode").onclick = () => { if (table && mode !== "quake") setMode("quake"); };
+  $("#select-tool").onclick = () => setTool(mode === "build" ? "select" : "weight");
   $("#lift-tool").onclick = () => setTool("lift");
   $("#cut-tool").onclick = () => {
     if (tool === "saw") setTool("select");
@@ -729,6 +801,7 @@
       markCut(state.pieces.find(piece => piece.id === state.selected));
     }
   };
+  $("#scale-tool").onclick = () => setTool(tool === "scale" ? "select" : "scale");
   $("#snap").onchange = event => { snap = M.fromMillimetres(+event.target.value); };
   $("#orbit-tool").onclick = () => setTool("orbit");
   $("#undo").onclick = () => undo();
@@ -775,7 +848,7 @@
     if (!sizes) return;
     const stl = STL.encode(pendingStl.asset, $("#stl-up").value, pendingStl.fileName);
     const piece = {...sizes, stl, name: "STL part", color: "#74979c", shape: "square",
-      x: M.banks[0].x, y: sizes.h / 2, z: 1.4, rx: 0, ry: 0, rz: 0};
+      x: stagingX, y: sizes.h / 2, z: 1.4, rx: 0, ry: 0, rz: 0};
     const complete = $("#stl-as-bridge").checked;
     const placement = complete ? M.fitStlBridge(piece) : state.pieces.some(other => M.touching(piece, other, 0)) ? nextTo(piece) : piece;
     if (makePiece("stl", piece, placement)) {
@@ -793,15 +866,15 @@
   });
 
   function requestDesign(useExample) {
-    pendingDesign = useExample ? M.example : M.blank;
+    pendingDesign = useExample ? (table ? M.exampleTable : M.example) : M.blank;
     if (!state.pieces.length && !state.loads.length) {
       replaceDesign();
       return;
     }
     const dialog = $("#design-dialog");
     dialog.returnValue = "cancel";
-    $("#design-title").textContent = useExample ? "Load the example bridge?" : "Start a new design?";
-    $("#design-description").textContent = useExample ? "The example replaces your current bridge and weights. You can undo it." : "This clears your current bridge and weights. You can undo it.";
+    $("#design-title").textContent = useExample ? `Load the example ${workshop}?` : "Start a new design?";
+    $("#design-description").textContent = useExample ? `The example replaces your current ${workshop} and weights. You can undo it.` : `This clears your current ${workshop} and weights. You can undo it.`;
     $("#design-confirm").textContent = useExample ? "Load example" : "Start building";
     dialog.showModal();
   }
@@ -815,6 +888,10 @@
       selectedLoad = null;
       testTarget = null;
     });
+    if (pendingDesign === M.exampleTable) {
+      scene.view("iso");
+      if (scene.eye) scene.fit();
+    }
   }
   $("#new-design").onclick = () => requestDesign(false);
   $("#load-example").onclick = () => requestDesign(true);
@@ -842,6 +919,23 @@
       result = null;
       clearPreparedFiles();
       render();
+    } else if (event.target.id === "weight-footprint") {
+      const footprint = event.target.value;
+      const {pieces, loads} = testScope();
+      const current = loads.find(load => load.id === selectedLoad);
+      if (current) {
+        const contact = footprint === "compact" && !M.topAt(pieces, current.x, current.z)
+          ? M.weightPlacement(pieces, current)?.contacts[0] : null;
+        if (!positionWeight(contact?.x ?? current.x, contact?.z ?? current.z, false, true, footprint)) render();
+      } else {
+        weightFootprint = footprint;
+        render();
+      }
+    } else if (event.target.id === "quake-intensity") {
+      acceleration = +event.target.value;
+      result = null;
+      clearPreparedFiles();
+      render();
     } else if (event.target.id === "report-scale") {
       reportScale = +event.target.value;
       clearPreparedFiles("pdf");
@@ -866,6 +960,10 @@
     } else if (field === "weight-mass") {
       updateWeightField(event.target);
       event.target.value = weight;
+    } else if (field === "structure-scale") {
+      const percent = event.target.valueAsNumber;
+      if (Number.isFinite(percent)) resizePercent = M.clamp(percent / 100, ...resizeLimits()) * 100;
+      event.target.value = Number(resizePercent.toFixed(2));
     } else if (field === "load-x" || field === "load-z") {
       const value = fieldValue(event.target);
       if (Number.isFinite(value)) {
@@ -938,6 +1036,14 @@
     }
     if (action === "saw") sawPiece();
     if (action === "delete") removePiece();
+    if (action === "scale-structure") {
+      const percent = inspector.querySelector('[data-field="structure-scale"]').valueAsNumber;
+      const bounds = M.structureBounds(state.pieces);
+      if (bounds && Number.isFinite(percent)) {
+        const factor = M.clamp(percent / 100, ...resizeLimits());
+        applyResize(M.scaleStructure(state, bounds.pivot, factor), factor);
+      }
+    }
     if (action === "fit-stl") {
       const piece = state.pieces.find(p => p.id === state.selected);
       if (piece?.stl) {
@@ -954,11 +1060,12 @@
       const mass = inspector.querySelector('[data-field="weight-mass"]');
       if (mass) updateWeightField(mass);
       const x = fieldValue(inspector.querySelector('[data-field="load-x"]'));
-      const z = fieldValue(inspector.querySelector('[data-field="load-z"]'));
+      const zField = inspector.querySelector('[data-field="load-z"]');
+      const z = zField ? fieldValue(zField) : loadZ;
       positionWeight(M.clamp(x, ...fieldLimits.x), M.clamp(z, ...fieldLimits.z), false);
     }
     if (action === "run") {
-      result = M.simulate(testScope());
+      result = M.simulate({...testScope(), acceleration: mode === "quake" ? acceleration : 0});
       testedAt = Date.now();
       clearPreparedFiles();
       render();
@@ -1016,7 +1123,7 @@
   }
 
   function woodPreview(drag, position) {
-    const piece = drag.moving || {...M.presets[drag.kind], kind: drag.kind};
+    const piece = drag.moving || {...presets[drag.kind], kind: drag.kind};
     if (drag.turning) {
       const step = drag.coarse ? 45 : 5;
       const delta = Math.round((position[0] - drag.start[0]) * 1.6 / step) * step;
@@ -1059,13 +1166,29 @@
     if (!point) return null;
     const rounded = [snapped("x", point[0]), snapped("z", point[2])];
     const {pieces} = testScope();
-    const [x, z] = M.topAt(pieces, ...rounded) ? rounded : [point[0], point[2]].map(n => Math.round(n * 1000) / 1000);
-    const top = (hit?.piece || side) && M.topAt(pieces, x, z);
-    return {load: {...drag.movingLoad, mass: drag.movingLoad?.mass ?? drag.mass, x, z}, y: (top ? top.y : point[1]) + .22,
+    const footprint = drag.movingLoad ? drag.movingLoad.footprint ?? "wide" : weightFootprint;
+    let [x, z] = rounded;
+    let top = M.weightPlacement(pieces, {x, z, footprint});
+    if (!top) {
+      [x, z] = [point[0], point[2]].map(n => Math.round(n * 1000) / 1000);
+      top = M.weightPlacement(pieces, {x, z, footprint});
+    }
+    if (footprint === "compact" && !hit?.piece && !side) top = null;
+    return {load: {...drag.movingLoad, mass: drag.movingLoad?.mass ?? drag.mass, x, z: top?.z ?? z, width: top?.width, footprint}, y: (top ? top.y : point[1]) + .22,
       supported: !!top};
   }
 
   function showPreview(drag, position) {
+    if (drag.resize) {
+      const offset = M.sub(position, drag.start);
+      const ratio = 1 + M.dot(offset, drag.direction) / M.dot(drag.direction, drag.direction);
+      drag.factor = M.clamp(drag.coarse ? Math.round(ratio * 20) / 20 : ratio, ...drag.limits);
+      drag.resized = M.scaleStructure(drag.before, drag.pivot, drag.factor);
+      dragHelper.hidden = false;
+      dragHelper.textContent = `${Math.round(drag.factor * 100)}% · Release to resize`;
+      scene.request();
+      return;
+    }
     const over = insideCanvas(position);
     drag.preview = !over ? null : (drag.kind || drag.moving) ? woodPreview(drag, position) : weightPreview(drag, position);
     viewport.classList.toggle("drag-over", !!drag.preview);
@@ -1097,7 +1220,7 @@
       positionWeight(load.x, load.z, false);
       return;
     }
-    announce("Place weights on the bridge deck before running the test.");
+    announce("Place weights on your design’s surface before running the test.");
   }
 
   for (const palette of [$("#materials"), $("#weights")]) {
@@ -1121,6 +1244,15 @@
       return;
     }
     const hit = scene.pick(...start);
+    const handle = tool === "scale" && scene.scaleHandle;
+    if (handle && (hit?.piece || Math.hypot(start[0] - handle.x, start[1] - handle.y) <= 16)) {
+      const [x, y] = scene.project(handle.pivot);
+      const direction = [Math.max(26, handle.x - x), Math.min(-26, handle.y - y)];
+      dragging = {id: event.pointerId, start, resize: true, direction, pivot: handle.pivot, limits: resizeLimits(),
+        before: structuredClone(state)};
+      canvas.setPointerCapture(event.pointerId);
+      return;
+    }
     const showHandles = mode === "build" && (tool === "select" || tool === "rotate");
     const liftHandle = showHandles && scene.liftHit(...start);
     const rotateHandle = showHandles && scene.rotateHit(...start);
@@ -1146,7 +1278,7 @@
     drag.coarse = event.shiftKey;
     if (M.length(M.sub(position, drag.start)) > 4) drag.far = true;
     if (!drag.far) return;
-    if (drag.button || drag.moving || drag.movingLoad) {
+    if (drag.button || drag.moving || drag.movingLoad || drag.resize) {
       drag.button?.classList.add("dragging");
       showPreview(drag, position);
     } else if (drag.orbiting || drag.camera) {
@@ -1160,9 +1292,13 @@
 
   document.addEventListener("pointerup", event => {
     if (event.pointerId !== dragging?.id) return;
-    if (dragging.far && (dragging.button || dragging.moving || dragging.movingLoad)) showPreview(dragging, pointer(event));
+    if (dragging.far && (dragging.button || dragging.moving || dragging.movingLoad || dragging.resize)) showPreview(dragging, pointer(event));
     const drag = clearDrag();
     if (drag.camera) return;
+    if (drag.resize) {
+      applyResize(drag.resized, drag.factor, drag.before);
+      return;
+    }
     if (drag.button && drag.far) suppressClick = drag.button;
     if (drag.preview?.placementY !== undefined) drag.preview.piece.y = drag.preview.placementY;
     if (drag.preview?.piece && drag.moving) {
@@ -1234,13 +1370,13 @@
     if (key === "-") scene.zoom(1 / 1.2);
     if (piece && key === "d") movePiece(piece, {y: M.clamp(piece.y - M.bottom(piece), ...fieldLimits.y)});
     if (key === "r" && mode === "build") openMeasurements();
-    if (key === "v") setTool(mode === "test" ? "weight" : "select");
+    if (key === "v") setTool(mode === "build" ? "select" : "weight");
     if (key === "o") setTool("orbit");
     if (key === "n" && mode === "build") setTool("nail");
     if (key === "l" && mode === "build") setTool("lift");
     if (key === "escape") {
       if (dragging) cancelDrag({pointerId: dragging.id});
-      setTool(mode === "test" ? "weight" : "select");
+      setTool(mode === "build" ? "select" : "weight");
     }
     if (key === "delete" && mode === "build") removePiece();
   });

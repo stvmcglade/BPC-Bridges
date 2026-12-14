@@ -28,27 +28,29 @@
 
   function buildScene(trial, width, height) {
     const canvas = document.createElement("canvas");
-    const data = {pieces: trial.pieces, nails: trial.nails, loads: [], result: null, selected: null, cutDistance: null};
+    const data = {workshop: trial.workshop, pieces: trial.pieces, nails: trial.nails, loads: [], result: null, selected: null, cutDistance: null};
     const scene = new Scene(canvas, () => data, {manual: true});
     scene.fitExport(trial.pieces, width, height);
     return {scene, canvas, data, frame: {width, height}};
   }
 
   function testHeadline(result) {
+    if (result.acceleration) return result.passed ? "Withstood shaking" : "Failed during shaking";
     if (result.total) return result.passed ? `Held ${result.total} kg` : `Failed at ${result.total} kg`;
     return result.passed ? "Held under its own weight" : "Failed under its own weight";
   }
 
   function videoOverlay(ctx, width, height, elapsed, result) {
-    const outcome = elapsed >= 2020;
-    const label = elapsed < 0 ? "Test setup" : outcome ? testHeadline(result) : "Gravity and load applied";
+    const outcome = elapsed >= (result.acceleration ? 3400 : 2020);
+    const label = elapsed < 0 ? "Test setup" : outcome ? testHeadline(result)
+      : result.acceleration ? `Shaking · ${result.acceleration} g peak` : "Gravity and load applied";
     ctx.save();
     ctx.fillStyle = "#112a25ee";
     ctx.fillRect(0, 0, width, 64);
     ctx.fillRect(0, height - 48, width, 48);
     ctx.fillStyle = colors.accent;
     ctx.font = "bold 13px Arial, sans-serif";
-    ctx.fillText("BRIDGE WORKSHOP", 24, 25);
+    ctx.fillText(result.workshop === "table" ? "TABLE WORKSHOP" : "BRIDGE WORKSHOP", 24, 25);
     ctx.fillStyle = "#f4f8ef";
     ctx.font = "bold 23px Arial, sans-serif";
     ctx.fillText(label, 24, 52);
@@ -69,7 +71,7 @@
     const width = 960;
     const height = 544;
     const fps = 24;
-    const frames = 108;
+    const frames = trial.result.acceleration ? 132 : 108;
     const {scene, data, frame} = buildScene(trial, width, height);
     data.loads = trial.loads;
     try {
@@ -111,7 +113,7 @@
     doc.setFillColor(colors.accent);
     doc.rect(margin, 13, 12, 2, "F");
     font(doc, 9, colors.muted, "bold");
-    doc.text("BRIDGE WORKSHOP", margin, 22);
+    doc.text(doc.workshop === "table" ? "TABLE WORKSHOP" : "BRIDGE WORKSHOP", margin, 22);
     font(doc, 25, colors.ink, "bold");
     doc.text(title, margin, 35);
     font(doc, 10, colors.muted);
@@ -202,7 +204,7 @@
       doc.setDrawColor(colors.line);
       doc.line(margin, 285, right, 285);
       font(doc, 8, colors.muted);
-      doc.text("Bridge Workshop / Pine bridge load test", margin, 290);
+      doc.text(doc.workshop === "table" ? "Table Workshop / Pine table test" : "Bridge Workshop / Pine bridge load test", margin, 290);
       doc.text(`${page} / ${count}`, right, 290, {align: "right"});
     }
   }
@@ -248,7 +250,8 @@
     doc.addPage();
     heading(doc, "Assembly views", partsByModel.size
       ? "Piece numbers match the cut list. Labels such as 3.1 refer to individual parts of STL model 3."
-      : "Piece numbers correspond to the cut list. The base supports are at the ends of the span.");
+      : trial.workshop === "table" ? "Piece numbers correspond to the cut list. The table rests on the test platform."
+        : "Piece numbers correspond to the cut list. The base supports are at the ends of the span.");
     const {scene, canvas, data, frame} = buildScene(trial, 1320, 620);
     data.spanLabel = `${printedDimensions(scale)(M.gapSpan)} mm clear gap`;
     for (const [view, title, y] of [["top", "Top view", 61], ["side", "Side view", 168]]) {
@@ -302,6 +305,7 @@
   }
 
   async function report(trial, scale) {
+    const table = trial.workshop === "table";
     const pieces = trial.pieces.slice().sort((a, b) => a.id - b.id);
     const imports = pieces.filter(piece => piece.stl);
     await Promise.all([loadScript("./vendor/jspdf.js"), ...(imports.length ? [loadScript("./stl-parts.js")] : [])]);
@@ -312,31 +316,37 @@
     }
     const stlParts = [...partsByModel.values()].flat();
     const doc = new window.jspdf.jsPDF({unit: "mm", format: "a4", compress: true, putOnlyUsedFonts: true});
-    doc.setProperties({title: "Bridge Workshop - Load test report", subject: "Pine bridge simulation and build measurements"});
+    doc.workshop = trial.workshop;
+    doc.setProperties({title: table ? "Table Workshop - Test report" : "Bridge Workshop - Load test report",
+      subject: "Pine simulation and build measurements"});
     const {scene, canvas, frame} = buildScene(trial, 1320, 760);
     scene.draw(0, frame);
     const result = trial.result;
     const mm = printedDimensions(scale);
     const date = new Date(trial.testedAt).toLocaleDateString("en-AU", {day: "numeric", month: "short", year: "numeric"});
-    heading(doc, "Load test report", `${date}  /  Seasoned radiata pine (MGP10)  /  Build scale 1:${scale}`);
+    heading(doc, result.acceleration ? "Earthquake test report" : "Load test report", `${date}  /  Seasoned radiata pine (MGP10)  /  Build scale 1:${scale}`);
     doc.addImage(canvas.toDataURL("image/jpeg", .93), "JPEG", margin, 52, usable, usable * frame.height / frame.width);
     font(doc, 8.5, colors.muted);
-    doc.text("Bridge as designed, before the test was run", margin, 161);
+    doc.text(`${table ? "Table" : "Bridge"} as designed, before the test was run`, margin, 161);
     doc.setFillColor(result.passed ? colors.tint : "#fff1e6");
     doc.roundedRect(margin, 168, usable, 29, 2, 2, "F");
     font(doc, 15, colors.ink, "bold");
     doc.text(testHeadline(result), margin + 4, 177);
     font(doc, 9.5);
-    doc.text(`${result.total} kg applied / ${(result.total * M.gravity).toLocaleString("en-AU", {maximumFractionDigits: 1})} N downward`, margin + 4, 183);
-    const importedBridge = trial.pieces.some(M.isStlBridge);
+    const force = (result.total * M.gravity).toLocaleString("en-AU", {maximumFractionDigits: 1});
+    doc.text(result.acceleration ? `${result.acceleration} g peak horizontal acceleration / ${result.total} kg applied`
+      : `${result.total} kg applied / ${force} N downward`, margin + 4, 183);
+    const importedBridge = !table && trial.pieces.some(M.isStlBridge);
     const outcome = result.passed
-      ? `Estimated sag ${(result.sag * 1000).toFixed(importedBridge ? 2 : 1)} mm / twist ${(result.maxTwist * 180 / Math.PI).toFixed(2)} degrees.`
+      ? result.acceleration ? "The table stayed upright in the simulated test."
+        : `Estimated sag ${(result.sag * 1000).toFixed(importedBridge ? 2 : 1)} mm${table ? "." : ` / twist ${(result.maxTwist * 180 / Math.PI).toFixed(2)} degrees.`}`
       : result.cause;
     doc.text(doc.splitTextToSize(outcome, usable - 8), margin + 4, 190);
     font(doc, 10, colors.ink, "bold");
     doc.text("Classroom build dimensions", margin, 207);
     font(doc, 9.5, colors.muted);
-    const summary = `At 1:${scale}, allow a ${mm(M.gapSpan)} mm clear gap and at least ${mm(M.minimumBearing)} mm of bearing at each end. The cut list and assembly use this scale. Load results refer to the simulated bridge. ${importedBridge ? "Imported bridges are modeled as connected pine." : "Nail performance is simplified."}`;
+    const summary = table ? `The cut list and assembly use build scale 1:${scale}. The tabletop, legs and bracing are tested at their as-designed size. Nail performance is simplified.`
+      : `At 1:${scale}, allow a ${mm(M.gapSpan)} mm clear gap and at least ${mm(M.minimumBearing)} mm of bearing at each end. The cut list and assembly use this scale. Load results refer to the simulated bridge. ${importedBridge ? "Imported bridges are modeled as connected pine." : "Nail performance is simplified."}`;
     doc.text(doc.splitTextToSize(summary, usable), margin, 213);
     font(doc, 9.5, colors.ink, "bold");
     const jointCount = trial.nails.reduce((count, joint) => count + joint.count, 0);
@@ -364,7 +374,8 @@
       stlParts.map(part => [part.id, ...part.dimensions.map(mm), ...part.center.map(mm)]));
     stlPartViews(doc, stlParts, mm);
     tablePages(doc, "Assembly positions",
-      `Piece centres in mm at 1:${scale}. The origin is midway between the supports at their top surface. X spans the gap, Y is height, and Z crosses the deck. Apply roll, turn, then tilt.`,
+      `Piece centres in mm at 1:${scale}. ${table ? "The origin is the centre of the test platform at floor level. Y is height."
+        : "The origin is midway between the supports at their top surface. X spans the gap, Y is height, and Z crosses the deck."} Apply roll, turn, then tilt.`,
       [["Piece", 24], ["X (mm)", 27, true], ["Y (mm)", 27, true], ["Z (mm)", 27, true], ["Roll (deg)", 25, true], ["Turn (deg)", 26, true], ["Tilt (deg)", 26, true]],
       pieces.map(p => [`#${p.id}`, mm(p.x), mm(p.y), mm(p.z), +p.rx.toFixed(1), +p.ry.toFixed(1), +p.rz.toFixed(1)]));
     if (trial.nails.length) tablePages(doc, "Nailed joints",
@@ -373,9 +384,13 @@
       trial.nails.map(joint => [`#${joint.a}`, `#${joint.b}`, joint.count, ...M.jointPoint(byId.get(joint.a), byId.get(joint.b)).point.map(mm)]));
     profilePages(doc, profiles, mm, scale);
     if (trial.loads.length) tablePages(doc, "Test weights",
-      "Load positions are in millimetres on the simulated bridge. X spans the gap and Z crosses the deck.",
-      [["Weight", 30], ["Mass (kg)", 40, true], ["Force (N)", 41, true], ["X (mm)", 35, true], ["Z (mm)", 36, true]],
-      trial.loads.map((load, index) => [index + 1, load.mass, (load.mass * M.gravity).toFixed(1), M.millimetres(load.x), M.millimetres(load.z)]));
+      "Load positions are in millimetres. Full-width weights distribute their load across their contact surfaces.",
+      [["Weight", 22], ["Mass (kg)", 30, true], ["Force (N)", 31, true], ["X (mm)", 29, true], ["Z (mm)", 29, true], ["Width (mm)", 41, true]],
+      trial.loads.map((load, index) => {
+        const target = result.loadTargets[load.id];
+        return [index + 1, load.mass, (load.mass * M.gravity).toFixed(1), M.millimetres(load.x),
+          M.millimetres(target?.z ?? load.z), target?.width ? M.millimetres(target.width) : load.footprint === "compact" ? "Compact" : "-"];
+      }));
     finishPages(doc);
     return doc.output("blob");
   }
