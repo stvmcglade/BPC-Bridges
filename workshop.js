@@ -297,7 +297,7 @@
   }
 
   function dimensionLimits(piece, key) {
-    if (piece.stlBridge && dimensions.includes(key)) return [.002, 15];
+    if ((piece.stlBridge || table && piece.stl) && dimensions.includes(key)) return [.002, 15];
     return piece.stl && dimensions.includes(key) ? [.002, fieldLimits[key][1]] : fieldLimits[key];
   }
 
@@ -514,7 +514,9 @@
     const current = loads.find(load => load.id === selectedLoad);
     const footprint = current ? current.footprint ?? "wide" : weightFootprint;
     const shaking = mode === "quake";
+    const force = value => value.toLocaleString("en-AU", {maximumFractionDigits: 1});
     const reportName = `${workshop}-${shaking ? "earthquake" : "load-test"}`;
+    const tabletop = result && (result.tableFlex?.[result.critical] ?? Object.values(result.tableFlex ?? {})[0]);
     const resultPanel = result
       ? `<div class="test-result ${result.passed ? "" : "fail"}" role="status">
           <strong>${result.acceleration ? result.passed ? "Withstood shaking" : "Failed during shaking"
@@ -524,17 +526,21 @@
           ${result.maxTwist >= .0001 ? `<p>Estimated twist ${(result.maxTwist * 180 / Math.PI).toFixed(2)}°.</p>` : ""}
           ${result.tipped ? `<p>${result.tipped} ${result.tipped === 1 ? "piece tipped" : "pieces tipped"}.</p>` : ""}
           ${result.fallen ? `<p>${result.fallen} ${result.fallen === 1 ? "piece fell" : "pieces fell"}.</p>` : ""}
+          ${tabletop ? `<p>Estimated tabletop thickness ${Number((tabletop.thickness * 1000).toFixed(1))} mm, with ${M.millimetres(tabletop.span)} mm between supports.</p>` : ""}
+          ${result.unmeasuredTabletops ? '<p>The mesh did not provide enough detail to estimate tabletop bending for every imported model.</p>' : ""}
+          ${result.unmeasuredSupports ? '<p>The mesh did not provide closed sections for every imported support. Those supports use approximate dimensions.</p>' : ""}
           ${result.peak > 0 ? `<p>Peak demand ${Math.round(result.peak * 100)}% of limit</p><progress max="100" value="${Math.min(100, Math.round(result.peak * 100))}" aria-label="Structural stress"></progress>` : ""}
         </div>` : "";
     return `
       ${importedBridges.length ? `<label><span class="field-label">Bridge to test</span><select id="test-target">
         <option value="">Whole workspace</option>${importedBridges.map(piece => `<option value="${piece.id}" ${isolated && piece.id === testTarget ? "selected" : ""}>${escapeHtml(piece.stl.fileName)} · #${piece.id}</option>`).join("")}
       </select></label>` : ""}
-      <div class="test-total"><span>Total applied mass</span><strong>${total} kg</strong><span>${(total * M.gravity).toLocaleString("en-AU", {maximumFractionDigits: 1})} N downward</span></div>
+      <div class="test-total"><span>Total applied mass</span><strong>${total} kg</strong><span>${force(total * M.gravity)} N downward</span>
+        ${shaking ? `<span>${force(total * M.gravity * acceleration)} N peak sideways from weights</span>` : ""}</div>
       <div class="test-controls">
         ${shaking ? `<label><span class="field-label">Shaking intensity</span><select id="quake-intensity">
           ${[[.2, "Light"], [.45, "Moderate"], [.8, "Strong"]].map(([value, label]) => `<option value="${value}" ${acceleration === value ? "selected" : ""}>${label} · ${value} g</option>`).join("")}
-        </select></label>` : ""}
+        </select></label><p class="simulation-note">Pine and weights create sideways force as the platform shakes. Test weights move with the tabletop until it gives way.</p>` : ""}
         <span class="field-heading">${current ? "MOVE SELECTED WEIGHT" : "PLACE BY POSITION"}</span>
         ${current ? "" : numberField("weight-mass", "Weight mass", weight, "kg", weightLimits, .01)}
         <label><span class="field-label">Weight footprint</span><select id="weight-footprint">
@@ -568,7 +574,8 @@
       ${loads.length ? `<ul class="load-list">${loads.map(load => `<li><button type="button" data-load-select="${load.id}" aria-pressed="${selectedLoad === load.id}" title="Select weight">${load.mass} kg · X ${M.millimetres(load.x)} mm${load.footprint === "compact" ? `, Z ${M.millimetres(load.z)} mm` : " · Full width"}</button><button type="button" data-load-delete="${load.id}" title="Remove weight" aria-label="Remove ${load.mass} kg weight">${icon("close")}</button></li>`).join("")}</ul>` : ""}
       ${loads.length && loads.length < state.loads.length ? `<button type="button" class="text-button" data-action="clear-loads">${icon("trash")} Clear this test’s weights</button>` : ""}
       <p class="simulation-note">${shaking ? "The platform shakes side to side. The test includes gravity, timber mass and the weights you placed." : "Gravity starts when you run the test. Pine self-weight is included and movement is magnified."}</p>
-      ${isolated ? '<p class="simulation-note">The simulation estimates strength from the STL shape and treats it as connected pine.</p>' : ""}`;
+      ${isolated ? '<p class="simulation-note">The simulation estimates strength from the STL shape and treats it as connected pine.</p>'
+        : table && pieces.some(piece => piece.stl) ? '<p class="simulation-note">Imported tabletop strength is estimated from mesh thickness and support spacing.</p>' : ""}`;
   }
 
   function makePiece(kind, source = null, placement = null) {

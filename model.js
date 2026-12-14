@@ -39,6 +39,10 @@
   const tableFloor = {id: "table-floor", x: 0, y: -.12, z: 0, l: 20, h: .24, w: 14, shape: "square"};
   const waterLevel = -1.64;
   const gravity = 9.80665;
+  const shakeDirection = unit([1, 0, .38]);
+  const quakeStart = 450;
+  const quakeEnd = 3650;
+  const quakeSeconds = (quakeEnd - quakeStart) / 1000;
   const pine = {density: 545, elasticity: 10e9, shearModulus: 670e6, bending: 17e6, tension: 7.7e6, compression: 18e6, shear: 2.6e6};
   // Representative virtual nail in pine. Real connection capacity depends on its detail.
   const nail = {stiffness: 220000, capacity: 800};
@@ -46,6 +50,54 @@
   const minLength = fromMillimetres(5);
   const ruler = new Intl.NumberFormat("en-AU", {maximumFractionDigits: 1});
   const millimetres = units => ruler.format(toMillimetres(units));
+
+  function shakePulse(t) {
+    const s = Math.sin(Math.PI * t);
+    const c = Math.cos(Math.PI * t);
+    const rate = 10 * Math.PI;
+    const wave = Math.sin(rate * (t - .5));
+    const envelope = s ** 4;
+    const slope = 4 * Math.PI * s ** 3 * c;
+    const curvature = 4 * Math.PI ** 2 * (3 * s ** 2 * c ** 2 - envelope);
+    return {distance: envelope * wave,
+      acceleration: ((curvature - rate ** 2 * envelope) * wave + 2 * rate * slope * Math.cos(rate * (t - .5))) / quakeSeconds ** 2};
+  }
+
+  const shakePeak = Math.max(...Array.from({length: 641}, (_, i) => Math.abs(shakePulse(i / 640).acceleration)));
+
+  function quakeFrame(acceleration, elapsed) {
+    const t = clamp((elapsed - quakeStart) / (quakeEnd - quakeStart), 0, 1);
+    const pulse = shakePulse(t);
+    const scale = acceleration / shakePeak;
+    return {offset: mul(shakeDirection, pulse.distance * scale * gravity / metresPerUnit), inertia: -pulse.acceleration * scale};
+  }
+
+  function quakeCrossing(acceleration, signedThreshold) {
+    if (!signedThreshold) return 350;
+    const direction = Math.sign(signedThreshold);
+    for (let time = quakeStart; time <= quakeEnd; time += 5) {
+      if (quakeFrame(acceleration, time).inertia * direction + 1e-5 >= Math.abs(signedThreshold)) return time;
+    }
+    return Infinity;
+  }
+
+  function quakeFailure(current, acceleration, demand, details) {
+    if (demand(0) > 1) return current?.time === 350 ? current : {...details, time: 350, inertia: 0};
+    for (const direction of [-1, 1]) {
+      if (demand(direction * acceleration) <= 1) continue;
+      let lo = 0;
+      let hi = acceleration;
+      for (let i = 0; i < 13; i++) {
+        const mid = (lo + hi) / 2;
+        if (demand(direction * mid) > 1) hi = mid;
+        else lo = mid;
+      }
+      const inertia = direction * hi;
+      const time = quakeCrossing(acceleration, inertia);
+      if (time < (current?.time ?? Infinity)) current = {...details, time, inertia};
+    }
+    return current;
+  }
 
   function basis(piece) {
     const [x, y, z] = [piece.rx, piece.ry, piece.rz].map(n => (n || 0) * Math.PI / 180);
@@ -186,10 +238,8 @@
     return geometry;
   }
 
-  function stlSurfaceAt(piece, x, z) {
-    const {vertices, bounds} = stlGeometry(piece);
-    if (x < bounds[0] || x > bounds[1] || z < bounds[2] || z > bounds[3]) return null;
-    let highest = null;
+  function stlVerticalRay({vertices, bounds}, x, z, hit) {
+    if (x < bounds[0] || x > bounds[1] || z < bounds[2] || z > bounds[3]) return;
     for (let i = 0; i < vertices.length; i += 3) {
       const [ax, ay, az] = vertices[i];
       const [bx, by, bz] = vertices[i + 1];
@@ -199,10 +249,222 @@
       const a = ((bz - cz) * (x - cx) + (cx - bx) * (z - cz)) / denominator;
       const b = ((cz - az) * (x - cx) + (ax - cx) * (z - cz)) / denominator;
       if (a < -1e-7 || b < -1e-7 || a + b > 1 + 1e-7) continue;
-      const y = a * ay + b * by + (1 - a - b) * cy;
-      if (highest === null || y > highest) highest = y;
+      hit(a * ay + b * by + (1 - a - b) * cy);
     }
+  }
+
+  function stlSurfaceAt(piece, x, z) {
+    let highest = null;
+    stlVerticalRay(stlGeometry(piece), x, z, y => {
+      if (highest === null || y > highest) highest = y;
+    });
     return highest;
+  }
+
+  function stlTableFeet(piece) {
+    const geometry = stlGeometry(piece);
+    if (!geometry.tableFeet) {
+      const y = geometry.vertices.reduce((min, point) => Math.min(min, point[1]), Infinity);
+      const points = geometry.vertices.filter(point => point[1] <= y + fromMillimetres(1));
+      geometry.tableFeet = {y, points};
+    }
+    return geometry.tableFeet;
+  }
+
+  function importedTableBending(piece, loads, drop) {
+    if (!loads.length) return null;
+    const geometry = stlGeometry(piece);
+    const {y: base, points: feet} = stlTableFeet(piece);
+    const ranges = [0, 2].map(index => extent(feet, index === 0 ? [1, 0, 0] : [0, 0, 1]));
+    const axis = ranges[0][1] - ranges[0][0] >= ranges[1][1] - ranges[1][0] ? 0 : 2;
+    const along = axis === 0 ? "x" : "z";
+    const across = axis === 0 ? "z" : "x";
+    const [left, right] = ranges[axis / 2];
+    const footSpan = right - left;
+    if (footSpan < fromMillimetres(40)) return null;
+    const footCenters = [feet.filter(point => point[axis] <= left + footSpan * .22),
+      feet.filter(point => point[axis] >= right - footSpan * .22)].map(end => {
+      const values = end.map(point => point[axis]);
+      return (Math.min(...values) + Math.max(...values)) / 2;
+    });
+    const [start, end] = footCenters;
+    const span = (end - start) * metresPerUnit;
+    if (span <= 0) return null;
+
+    const mass = loads.reduce((sum, load) => sum + load.mass, 0);
+    const mean = read => loads.reduce((sum, load) => sum + load.mass * read(load), 0) / mass;
+    const topY = mean(load => load.target.y);
+    const depth = topY - base;
+    if (depth < fromMillimetres(35)) return null;
+    const deckBounds = geometry.bounds.slice(axis === 0 ? 2 : 0, axis === 0 ? 4 : 2);
+    const deckWidth = (deckBounds[1] - deckBounds[0]) * metresPerUnit;
+    const deckAcross = mean(load => load[across]);
+    const thicknesses = [];
+    for (const station of [.18, .34, .5, .66, .82]) {
+      const alongAt = start + (end - start) * station;
+      for (const acrossAt of [deckAcross, ...[.32, .68].map(t => deckBounds[0] + t * (deckBounds[1] - deckBounds[0]))]) {
+        let top = -Infinity;
+        let underside = -Infinity;
+        const heights = [];
+        stlVerticalRay(geometry, ...(axis === 0 ? [alongAt, acrossAt] : [acrossAt, alongAt]), height => {
+          heights.push(height);
+          top = Math.max(top, height);
+        });
+        if (Math.abs(top - topY) > fromMillimetres(12)) continue;
+        for (const height of heights) if (height < top - 1e-6) underside = Math.max(underside, height);
+        const thickness = top - underside;
+        if (thickness > 1e-6 && thickness < depth * .72) thicknesses.push(thickness * metresPerUnit);
+      }
+    }
+    if (!thicknesses.length || deckWidth <= 0) return null;
+    thicknesses.sort((a, b) => a - b);
+    const thickness = thicknesses[Math.floor((thicknesses.length - 1) * .25)];
+    const width = loads.some(load => load.wide) ? deckWidth : Math.min(deckWidth, .05 + 4 * thickness);
+    const inertia = width * thickness ** 3 / 12;
+    const bendingCapacity = pine.bending * width * thickness ** 2 / 6;
+    const forces = loads.map(load => ({
+      station: clamp((load[along] - start) * metresPerUnit, 0, span),
+      force: load.mass * gravity
+    }));
+    const selfWeight = deckWidth * span * thickness * pine.density * gravity;
+    for (let i = 0; i < 6; i++) forces.push({station: span * (i + .5) / 6, force: selfWeight / 6});
+
+    // Treat the measured tabletop as a simply supported timber strip.
+    const origin = axis === 0 ? piece.x : piece.z;
+    const stations = [...new Set([...Array.from({length: 19}, (_, i) => span * i / 18), ...forces.map(load => load.station)])]
+      .sort((a, b) => a - b);
+    let peak = 0;
+    let sag = 0;
+    const values = stations.map(position => {
+      let moment = 0;
+      let bend = 0;
+      for (const {station, force} of forces) {
+        const before = position <= station;
+        const distance = before ? position : span - position;
+        const opposite = before ? span - station : station;
+        moment += force * opposite / span * distance;
+        bend += force * opposite * distance * (span ** 2 - opposite ** 2 - distance ** 2) / (6 * span * pine.elasticity * inertia);
+      }
+      const s = start + position / metresPerUnit - origin;
+      peak = Math.max(peak, moment / bendingCapacity, bend / (span * .04));
+      sag = Math.max(sag, bend);
+      return {s, y: -bend / metresPerUnit};
+    });
+    return {axis, origin, base: base - drop, depth, values, thickness, span: end - start, peak, sag, failed: peak > 1};
+  }
+
+  function tableLegSections(vertices, y) {
+    const links = new Map();
+    function at(a, b) {
+      const t = (y - a[1]) / (b[1] - a[1]);
+      const x = a[0] + (b[0] - a[0]) * t;
+      const z = a[2] + (b[2] - a[2]) * t;
+      const key = `${Math.round(x * 100000)},${Math.round(z * 100000)}`;
+      if (!links.has(key)) links.set(key, {point: [x, z], next: new Set()});
+      return links.get(key);
+    }
+    for (let i = 0; i < vertices.length; i += 3) {
+      const [a, b, c] = vertices.slice(i, i + 3);
+      const ends = [[a, b], [b, c], [c, a]].filter(([p, q]) => (p[1] > y) !== (q[1] > y)).map(([p, q]) => at(p, q));
+      if (ends.length !== 2 || ends[0] === ends[1]) continue;
+      ends[0].next.add(ends[1]);
+      ends[1].next.add(ends[0]);
+    }
+    const loops = [];
+    const visited = new Set();
+    for (const start of links.values()) {
+      if (visited.has(start) || start.next.size !== 2) continue;
+      const points = [];
+      let previous;
+      let node = start;
+      while (node?.next.size === 2 && !visited.has(node)) {
+        visited.add(node);
+        points.push(node.point);
+        const next = [...node.next].find(neighbor => neighbor !== previous);
+        previous = node;
+        node = next;
+      }
+      if (node === start && points.length >= 3) loops.push(points);
+    }
+    function contains(points, [x, z]) {
+      return points.reduce((inside, [ax, az], i) => {
+        const [bx, bz] = points[(i + 1) % points.length];
+        return (az > z) !== (bz > z) && x < ax + (bx - ax) * (z - az) / (bz - az) ? !inside : inside;
+      }, false);
+    }
+    return loops.flatMap(points => {
+      const surrounding = loops.filter(loop => loop !== points && contains(loop, points[0]));
+      if (surrounding.length % 2) return [];
+      const [dx, , dz] = shakeDirection;
+      const [cx, cz] = points[0];
+      const project = ([x, z]) => [(dx * (x - cx) + dz * (z - cz)) * metresPerUnit,
+        (-dz * (x - cx) + dx * (z - cz)) * metresPerUnit];
+      const holes = loops.filter(loop => loop !== points && contains(points, loop[0]) &&
+        loops.filter(other => other !== loop && contains(other, loop[0])).length === surrounding.length + 1);
+      let area = 0;
+      let first = 0;
+      let second = 0;
+      for (const loop of [points, ...holes]) {
+        const polygon = loop.map(project);
+        let a = 0;
+        let q = 0;
+        let j = 0;
+        polygon.forEach(([u, v], i) => {
+          const [nextU, nextV] = polygon[(i + 1) % polygon.length];
+          const term = u * nextV - v * nextU;
+          a += term;
+          q += term * (u + nextU);
+          j += term * (u ** 2 + u * nextU + nextU ** 2);
+        });
+        const sign = (loop === points ? 1 : -1) * Math.sign(a);
+        area += sign * a / 2;
+        first += sign * q / 6;
+        second += sign * j / 12;
+      }
+      if (area <= 1e-9) return [];
+      const center = first / area;
+      const inertia = second - area * center ** 2;
+      const radius = Math.max(...points.map(point => Math.abs(project(point)[0] - center)));
+      return inertia > 1e-15 ? [{area, inertia, radius}] : [];
+    });
+  }
+
+  function importedTableSway(piece, loads, drop, acceleration) {
+    const geometry = stlGeometry(piece);
+    const base = stlTableFeet(piece).y;
+    const top = geometry.vertices.reduce((max, point) => Math.max(max, point[1]), -Infinity);
+    const height = top - base;
+    if (height < fromMillimetres(35)) return null;
+    const self = sampleWoodMass({piece}, true);
+    const masses = [{mass: self.mass, y: self.y}, ...loads.map(load => ({mass: load.mass, y: load.centerY}))];
+    const verticalForce = masses.reduce((sum, mass) => sum + mass.mass, 0) * gravity;
+    let peak = 0;
+    let failure;
+    let drift = 0;
+    let measured = false;
+    for (const station of [.12, .31, .51, .72]) {
+      const y = base + station * height;
+      const sections = tableLegSections(geometry.vertices, y);
+      if (!sections.length) continue;
+      measured = true;
+      // Supports share lateral shear and moment at a common deflection and curvature.
+      const area = sections.reduce((sum, section) => sum + section.area, 0);
+      const inertia = sections.reduce((sum, section) => sum + section.inertia, 0);
+      const radius = Math.max(...sections.map(section => section.radius));
+      const moment = masses.reduce((sum, mass) => sum + mass.mass * gravity * Math.max(0, mass.y - y) * metresPerUnit, 0);
+      const length = height * metresPerUnit;
+      const perG = moment * radius / (inertia * pine.bending);
+      const axial = verticalForce / (area * pine.compression);
+      const shear = 1.5 * verticalForce / (area * pine.shear);
+      const demand = inertiaG => Math.max(axial + Math.abs(inertiaG) * perG, Math.abs(inertiaG) * shear);
+      drift = Math.max(drift, moment * length ** 2 / (3 * pine.elasticity * inertia) / metresPerUnit);
+      peak = Math.max(peak, demand(acceleration));
+      failure = quakeFailure(failure, acceleration, demand, {id: piece.id, plane: y - drop, cause: "The imported supports give way under the combined weight and shaking."});
+    }
+    const slices = [.24, .48, .73].map(t => base - drop + t * height);
+    if (failure) slices.push(failure.plane);
+    slices.sort((a, b) => a - b);
+    return measured ? {base: base - drop, height, drift, peak, failure, slices} : null;
   }
 
   function isStlBridge(piece) {
@@ -348,11 +610,11 @@
     return Math.min(...mesh(piece).vertices.map(point => point[1]));
   }
 
-  function gravityBody(piece) {
+  function gravityBody(piece, table) {
     const geometry = mesh(piece);
+    const vertices = table && piece.stl ? stlGeometry(piece).vertices : geometry.vertices;
     const [x, y, z] = [0, 1, 2].map(axis => {
-      const points = geometry.vertices.map(v => v[axis]);
-      return [Math.min(...points), Math.max(...points)];
+      return extent(vertices, axis === 0 ? [1, 0, 0] : axis === 1 ? [0, 1, 0] : [0, 0, 1]);
     });
     return {piece, geometry, x, y, z};
   }
@@ -389,8 +651,8 @@
       links.get(a).push(b);
       links.get(b).push(a);
     }
-    const bodies = new Map(pieces.map(piece => [piece.id, gravityBody(piece)]));
-    const supports = (table ? [tableFloor] : banks).map(gravityBody);
+    const bodies = new Map(pieces.map(piece => [piece.id, gravityBody(piece, table)]));
+    const supports = (table ? [tableFloor] : banks).map(piece => gravityBody(piece, false));
     const ground = table ? 0 : waterLevel;
     const waiting = [];
     const seen = new Set();
@@ -419,7 +681,12 @@
           const onBank = banks.includes(obstacle.piece);
           const imported = onBank && isStlBridge(body.piece);
           const bearing = imported ? stlBearing(body.piece, obstacle.piece) : null;
-          const verticalOffset = imported ? bearing ? -bearing.bottom : -Infinity : verticalContact(body, obstacle);
+          let verticalOffset = imported ? bearing ? -bearing.bottom : -Infinity : verticalContact(body, obstacle);
+          if (obstacle.piece === tableFloor && body.piece.stl) {
+            const feet = stlTableFeet(body.piece);
+            const onFloor = feet.points.some(([x, , z]) => x >= obstacle.x[0] && x <= obstacle.x[1] && z >= obstacle.z[0] && z <= obstacle.z[1]);
+            verticalOffset = onFloor ? -feet.y : -Infinity;
+          }
           const contact = verticalOffset + offset;
           if (Number.isFinite(contact) && verticalOffset <= .065 && (contact >= group.lowestDrop - 1e-7 || imported)) {
             const landing = contact > -.004 ? 0 : contact;
@@ -448,6 +715,12 @@
   function footprint(contacts) {
     const points = [];
     for (const {body, obstacle} of contacts) {
+      if (obstacle.piece === tableFloor && body.piece.stl) {
+        for (const [x, , z] of stlTableFeet(body.piece).points) {
+          if (x >= obstacle.x[0] && x <= obstacle.x[1] && z >= obstacle.z[0] && z <= obstacle.z[1]) points.push([x, z]);
+        }
+        continue;
+      }
       const bounds = ["x", "z"].map(axis => [Math.max(body[axis][0], obstacle[axis][0]), Math.min(body[axis][1], obstacle[axis][1])]);
       for (const x of bounds[0]) for (const z of bounds[1]) points.push([x, z]);
     }
@@ -489,8 +762,45 @@
       axis: [direction[1], 0, -direction[0]], angle: clamp(.62 + nearest * .85, .62, 1.52), lost: true};
   }
 
-  function sampleWoodMass(body) {
+  function shakingTip(group, contacts, center, height, acceleration) {
+    const direction = [shakeDirection[0], shakeDirection[2]];
+    let first;
+    for (const sign of [-1, 1]) {
+      const poseAt = inertia => tippingPose(group, contacts, add(center, mul(direction, height * inertia)));
+      const pose = poseAt(sign * acceleration);
+      if (!pose) continue;
+      let lo = 0;
+      let hi = acceleration;
+      for (let i = 0; i < 13; i++) {
+        const mid = (lo + hi) / 2;
+        if (poseAt(sign * mid)) hi = mid;
+        else lo = mid;
+      }
+      const time = quakeCrossing(acceleration, sign * hi);
+      if (time < (first?.time ?? Infinity)) first = {...pose, time};
+    }
+    return first;
+  }
+
+  function sampleWoodMass(body, table) {
     const p = body.piece;
+    if (table && p.stl) {
+      const {local} = stlGeometry(p);
+      let volume = 0;
+      const moment = [0, 0, 0];
+      for (let i = 0; i < local.length; i += 3) {
+        const a = local[i];
+        const b = local[i + 1];
+        const c = local[i + 2];
+        const tetrahedron = dot(a, cross(b, c)) / 6;
+        volume += tetrahedron;
+        for (let axis = 0; axis < 3; axis++) moment[axis] += tetrahedron * (a[axis] + b[axis] + c[axis]) / 4;
+      }
+      if (Math.abs(volume) > 1e-7 && Math.abs(volume) <= p.l * p.h * p.w * 1.02) {
+        const [x, y, z] = worldPoint(p, moment.map(value => value / volume));
+        return {mass: Math.abs(volume) * metresPerUnit ** 3 * pine.density, x, y, z};
+      }
+    }
     const profile = timberProfile(p);
     let twiceArea = 0;
     const moment = [0, 0];
@@ -512,14 +822,23 @@
     const nails = state.nails.filter(j => existing.has(j.a) && existing.has(j.b) && touching(existing.get(j.a), existing.get(j.b)));
     const {settled, falling, bodies} = settleGravity(state.pieces, nails, table);
     const loads = state.loads.map(load => ({...load, placement: weightPlacement(state.pieces, load)}));
-    const contactLoads = loads.flatMap(load => (load.placement?.contacts ?? []).map(contact => ({
-      x: contact.x, y: contact.y, z: contact.z, mass: load.mass * contact.share,
-      target: {piece: contact.piece, y: contact.y}, wide: !!load.placement.width
-    })));
-    const massByGroup = new Map(settled.map(group => [group, group.members.map(sampleWoodMass)]));
+    const stack = new Map();
+    const contactLoads = loads.flatMap(load => {
+      if (!load.placement) return [];
+      const key = `${load.x},${load.placement.z}`;
+      const offset = stack.get(key) ?? 0;
+      const {height} = weightSize(load.mass);
+      stack.set(key, offset + height + .12);
+      return load.placement.contacts.map(contact => ({
+        x: contact.x, y: contact.y, z: contact.z, mass: load.mass * contact.share,
+        centerY: contact.y + offset + height / 2,
+        target: {piece: contact.piece, y: contact.y}, wide: !!load.placement.width
+      }));
+    });
+    const massByGroup = new Map(settled.map(group => [group, group.members.map(body => sampleWoodMass(body, table))]));
     for (const load of contactLoads) {
       const target = bodies.get(load.target.piece.id);
-      massByGroup.get(target?.group)?.push(load);
+      massByGroup.get(target?.group)?.push(acceleration ? {...load, y: load.centerY} : load);
     }
     const massCenters = new Map();
     for (const group of settled.slice().reverse()) {
@@ -539,6 +858,7 @@
     const stable = [];
     const floorContacts = new Map();
     const tippedGroups = new Map();
+    const shakingTips = new Map();
     let tipped = 0;
     for (const group of settled) {
       const support = group.contacts.filter(contact => !tippedGroups.has(contact.obstacle.group));
@@ -550,11 +870,8 @@
         if (!tip && acceleration) {
           const floor = Math.max(...support.map(contact => contact.y));
           const height = Math.max(0, y + group.offset - floor);
-          // At the peak, horizontal ground acceleration moves the effective load line.
-          const shift = height * acceleration;
-          const direction = unit([1, .38]);
-          tip = tippingPose(group, support, add(center, mul(direction, shift))) ??
-            tippingPose(group, support, sub(center, mul(direction, shift)));
+          const candidate = shakingTip(group, support, center, height, acceleration);
+          if (candidate) shakingTips.set(group, candidate);
         }
       } else if (lostSupport) {
         tip = {...tippedGroups.get(lostSupport.obstacle.group), drop: group.offset};
@@ -564,10 +881,9 @@
         tipped += group.members.length;
       }
       for (const {piece} of group.members) {
-        const [centerX, centerZ] = massCenters.get(group).center;
-        poses[piece.id] = tip || {drop: group.offset, ...(acceleration ? {rockPivot: [centerX, Math.max(...support.map(contact => contact.y), 0), centerZ]} : {})};
+        poses[piece.id] = tip || {drop: group.offset};
         if (tip) continue;
-        const landed = {...piece, y: piece.y + group.offset};
+        const landed = group.offset ? {...piece, y: piece.y + group.offset} : piece;
         stable.push(landed);
         if (table) {
           const onFloor = support.some(contact => contact.body.piece.id === piece.id && contact.obstacle.piece === tableFloor);
@@ -581,21 +897,89 @@
 
     const total = Math.round(loads.reduce((sum, load) => sum + load.mass, 0) * 100) / 100;
     const stableLoads = contactLoads.filter(load => !poses[load.target.piece.id].lost).map(load => ({
-      ...load, target: {...load.target, y: load.target.y + poses[load.target.piece.id].drop}
+      ...load, centerY: load.centerY + poses[load.target.piece.id].drop,
+      target: {...load.target, y: load.target.y + poses[load.target.piece.id].drop}
     }));
     const contacts = table ? floorContacts : new Map(stable.map(piece => [piece.id, supportContacts(piece)]));
     const connections = nails.filter(j => contacts.has(j.a) && contacts.has(j.b));
     const components = connectedComponents(stable, connections, contacts);
     const supported = [...components.values()].some(component => component.banks.size >= (table ? 1 : 2));
     const imported = !table && state.pieces.some(isStlBridge);
+    const tableFlex = {};
+    const tableSway = {};
+    let unmeasuredTabletops = 0;
+    let unmeasuredSupports = 0;
+    if (table) for (const piece of stable) {
+      if (!piece.stl || !floorContacts.get(piece.id).length) continue;
+      const applied = stableLoads.filter(load => load.target.piece.id === piece.id);
+      if (acceleration) {
+        const sway = importedTableSway(piece, applied, poses[piece.id].drop, acceleration);
+        if (sway) tableSway[piece.id] = sway;
+        else unmeasuredSupports++;
+      }
+      if (!applied.length) continue;
+      const estimate = importedTableBending(piece, applied, poses[piece.id].drop);
+      if (estimate) tableFlex[piece.id] = estimate;
+      else unmeasuredTabletops++;
+    }
     const result = stableLoads.length || supported
-      ? analyze({pieces: stable, nails: connections, loads: stableLoads}, contacts, table)
+      ? analyze({pieces: stable, nails: connections, loads: stableLoads}, contacts, table, tableFlex, acceleration, tableSway)
       : {passed: false, movement: {}, peak: 0, sag: 0, limit: null, cause: table ? "The design lost its support on the floor." : imported
         ? `${bearingRequirement} In Build, select the STL and choose Fit across supports.`
         : `No connected timber spans both supports. ${bearingRequirement}`};
+    for (const [id, estimate] of Object.entries(tableFlex)) {
+      result.sag = Math.max(result.sag, estimate.sag);
+      const peak = result.peak;
+      result.peak = Math.max(peak, estimate.peak);
+      if (estimate.failed) {
+        const failure = {id: Number(id), time: 350, inertia: 0, cause: "The imported tabletop exceeds its bending limit and gives way."};
+        result.passed = false;
+        if (acceleration && (result.failure?.time ?? Infinity) >= failure.time) result.failure = failure;
+        if (estimate.peak > peak) {
+          result.critical = failure.id;
+          result.failedJoint = undefined;
+          result.cause = failure.cause;
+        }
+      }
+    }
+    for (const sway of Object.values(tableSway)) {
+      result.peak = Math.max(result.peak, sway.peak);
+      if (sway.failure && sway.failure.time < (result.failure?.time ?? Infinity)) result.failure = sway.failure;
+      if (sway.peak > 1) result.passed = false;
+    }
+    if (acceleration) {
+      const failedGroup = bodies.get(result.failure?.id)?.group;
+      for (const group of settled) {
+        if (tippedGroups.has(group)) continue;
+        const tip = shakingTips.get(group);
+        const survivingFoot = group.contacts.some(contact => !tippedGroups.has(contact.obstacle.group));
+        const lostSupport = survivingFoot ? null : tippedGroups.get(group.contacts[0]?.obstacle.group);
+        const candidate = lostSupport ? {...lostSupport, drop: group.offset} : tip;
+        if (!candidate || (group === failedGroup && result.failure.time <= candidate.time)) continue;
+        tippedGroups.set(group, candidate);
+        tipped += group.members.length;
+        for (const {piece} of group.members) poses[piece.id] = candidate;
+        if (group === failedGroup) result.failure = undefined;
+      }
+      if (result.failure) {
+        const {id, joint, cause} = result.failure;
+        result.critical = id;
+        result.failedJoint = joint;
+        result.cause = cause;
+        const remaining = connections.filter(j => joint ? j.a !== joint.a || j.b !== joint.b : j.a !== id && j.b !== id);
+        const brokenComponents = connectedComponents(stable, remaining, contacts);
+        for (const piece of stable) {
+          if (brokenComponents.get(piece.id).banks.size || poses[piece.id].lost) continue;
+          const landed = bodies.get(piece.id);
+          if (landed.group !== failedGroup) continue;
+          poses[piece.id].breakDrop = Math.max(0, landed.y[0] + poses[piece.id].drop);
+        }
+      }
+    }
     const lostContact = contactLoads.find(load => poses[load.target.piece.id].lost);
-    const fallenCount = state.pieces.length - stable.length;
-    if (lostContact || loads.some(load => !load.placement)) {
+    const unsupportedCount = state.pieces.filter(piece => poses[piece.id].lost).length;
+    const fallenCount = unsupportedCount + state.pieces.filter(piece => poses[piece.id].breakDrop > .004).length;
+    if ((lostContact || loads.some(load => !load.placement)) && !result.failure) {
       result.passed = false;
       result.critical = lostContact?.target.piece.id;
       result.cause = poses[result.critical]?.angle
@@ -607,7 +991,7 @@
           : "A weight fell when its support gave way.";
       result.limit = null;
     }
-    if (table && fallenCount) {
+    if (table && unsupportedCount && !result.failure) {
       result.passed = false;
       result.cause = tipped
         ? acceleration ? "The design tipped during the shaking." : "Part of the design tipped under gravity and load."
@@ -620,7 +1004,8 @@
       const main = supports.reduce((best, support) => support.share > best.share ? support : best);
       return [id, {id: main.id, y: placement.y, z: placement.z, width: placement.width, supports}];
     }));
-    return {...result, total, poses, twist, maxTwist, loadTargets, tipped, fallen: fallenCount, acceleration, workshop: table ? "table" : "bridge"};
+    return {...result, total, poses, twist, maxTwist, loadTargets, tipped, fallen: fallenCount, acceleration, tableFlex, tableSway,
+      unmeasuredTabletops, unmeasuredSupports, workshop: table ? "table" : "bridge"};
   }
 
   function bridgeTwist(pieces, loads, nails, contacts, components) {
@@ -832,6 +1217,11 @@
     return {y, z: (left + right) / 2, width: right - left, contacts};
   }
 
+  function weightSize(mass) {
+    const scale = clamp(Math.log2(Math.max(1, mass) / 5), -1.25, 4.6);
+    return {size: .57 + scale * .11, height: .23 + scale * .042};
+  }
+
   function example() {
     const pieces = [];
     const nails = [];
@@ -988,9 +1378,9 @@
     const stiffness = new Float64Array(count).fill(.015);
     fixed.forEach(i => { stiffness[i] = 1e11; });
     const diagonal = stiffness.slice();
-    edges.forEach(({a, b, axial, flex, axis}) => {
+    edges.forEach(({a, b, axial, flex, axis, lateral, sideFlex}) => {
       for (let i = 0; i < 3; i++) {
-        const value = flex + (axial - flex) * axis[i] ** 2;
+        const value = flex + (axial - flex) * axis[i] ** 2 + (lateral ? (sideFlex - flex) * lateral[i] ** 2 : 0);
         diagonal[a + i] += value;
         diagonal[b + i] += value;
       }
@@ -1003,14 +1393,15 @@
     const tolerance = Math.max(1e-14, error * 1e-11);
     for (let iter = 0; iter < Math.min(1800, count * 7) && error > tolerance; iter++) {
       for (let i = 0; i < count; i++) applied[i] = stiffness[i] * direction[i];
-      edges.forEach(({a, b, axial, flex, axis}) => {
+      edges.forEach(({a, b, axial, flex, axis, lateral, sideFlex}) => {
         const dx = direction[b] - direction[a];
         const dy = direction[b + 1] - direction[a + 1];
         const dz = direction[b + 2] - direction[a + 2];
         const onAxis = (axial - flex) * (dx * axis[0] + dy * axis[1] + dz * axis[2]);
-        const rx = flex * dx + onAxis * axis[0];
-        const ry = flex * dy + onAxis * axis[1];
-        const rz = flex * dz + onAxis * axis[2];
+        const onSide = lateral ? (sideFlex - flex) * (dx * lateral[0] + dy * lateral[1] + dz * lateral[2]) : 0;
+        const rx = flex * dx + onAxis * axis[0] + onSide * (lateral?.[0] ?? 0);
+        const ry = flex * dy + onAxis * axis[1] + onSide * (lateral?.[1] ?? 0);
+        const rz = flex * dz + onAxis * axis[2] + onSide * (lateral?.[2] ?? 0);
         applied[a] -= rx; applied[b] += rx;
         applied[a + 1] -= ry; applied[b + 1] += ry;
         applied[a + 2] -= rz; applied[b + 2] += rz;
@@ -1029,7 +1420,7 @@
     return output;
   }
 
-  function analyze(state, contacts, table) {
+  function analyze(state, contacts, table, tableFlex, acceleration = 0, tableSway = {}) {
     const byId = new Map(state.pieces.map(p => [p.id, p]));
     const joints = state.nails.filter(j => byId.has(j.a) && byId.has(j.b) && touching(byId.get(j.a), byId.get(j.b)));
     const components = connectedComponents(state.pieces, joints, contacts);
@@ -1111,10 +1502,14 @@
         const spanLength = span?.length ?? p.l;
         const start = span?.start ?? -p.l / 2;
         const end = span?.end ?? p.l / 2;
+        const flexScale = pine.elasticity * 12 * metresPerUnit ** 2 / (spanLength ** 2 * distance);
         edges.push({a: a.index, b: b.index, axis: span ? [1, 0, 0] : axis, id: p.id,
           // The solver uses workplane displacement and physical force in newtons.
           axial: pine.elasticity * properties.area * metresPerUnit ** 2 / distance,
-          flex: pine.elasticity * 12 * properties.inertia * metresPerUnit ** 2 / (spanLength ** 2 * distance),
+          flex: flexScale * (acceleration ? hInertia : properties.inertia),
+          ...(acceleration ? {vertical, lateral, gravityFlex: flexScale * properties.inertia, sideFlex: flexScale * wInertia,
+            verticalInertia: hInertia * metresPerUnit ** 4, lateralInertia: wInertia * metresPerUnit ** 4,
+            height: p.h * metresPerUnit, width: p.w * metresPerUnit, station: middle} : {}),
           area: properties.area * metresPerUnit ** 2, inertia: properties.inertia * metresPerUnit ** 4,
           size: properties.size * metresPerUnit, span: spanLength * metresPerUnit,
           arm: Math.max(.15, Math.min(middle - start, end - middle)) * metresPerUnit,
@@ -1130,6 +1525,14 @@
       edges.push({a: nodeAt(j.a, j.sa), b: nodeAt(j.b, j.sb), axial: stiffness, flex: stiffness, axis: [1, 0, 0], joint: j});
     });
     const force = new Float64Array(count);
+    const sideways = new Float64Array(count);
+    function applyWeight(index, weight) {
+      force[index + 1] -= weight;
+      if (acceleration) {
+        sideways[index] += weight * shakeDirection[0];
+        sideways[index + 2] += weight * shakeDirection[2];
+      }
+    }
     for (const edge of edges) {
       if (!edge.selfWeight) continue;
       force[edge.a + 1] -= edge.selfWeight / 2;
@@ -1138,24 +1541,63 @@
     participating.forEach(p => {
       if (worldSpans[p.id]) return;
       const samples = nodes.get(p.id);
-      const loadPerMetre = pineMass(p) * gravity / p.l;
+      const mass = acceleration && p.stl ? sampleWoodMass({piece: p}, true).mass : pineMass(p);
+      const loadPerMetre = mass * gravity / p.l;
       for (let i = 1; i < samples.length; i++) {
         const halfSegment = loadPerMetre * (samples[i].s - samples[i - 1].s) / 2;
-        force[samples[i - 1].index + 1] -= halfSegment;
-        force[samples[i].index + 1] -= halfSegment;
+        applyWeight(samples[i - 1].index, halfSegment);
+        applyWeight(samples[i].index, halfSegment);
       }
     });
-    loadNodes.forEach(load => { force[nodeAt(load.target.piece.id, load.s) + 1] -= load.mass * gravity; });
+    loadNodes.forEach(load => applyWeight(nodeAt(load.target.piece.id, load.s), load.mass * gravity));
     const movement = {};
-    const displacement = solve(edges, fixed, force);
+    const seismicMovement = {};
+    const gravityEdges = acceleration ? edges.map(edge => edge.lateral
+      ? {...edge, flex: edge.gravityFlex, lateral: undefined} : edge) : edges;
+    const displacement = solve(gravityEdges, fixed, force);
+    const seismic = acceleration ? solve(edges, fixed, sideways) : null;
     nodes.forEach((list, id) => { movement[id] = list.map(({s, index}) => ({s, y: displacement[index + 1]})); });
-    const sag = Math.max(0, ...Object.values(movement).flatMap(samples => samples.map(sample => -sample.y)));
+    if (seismic) nodes.forEach((list, id) => { seismicMovement[id] = list.map(({s, index}) =>
+      ({s, x: seismic[index], y: seismic[index + 1], z: seismic[index + 2]})); });
+    const sag = Math.max(0, ...Object.entries(movement).filter(([id]) => !tableFlex[id] && !tableSway[id])
+      .flatMap(([, samples]) => samples.map(sample => -sample.y)));
     let peak = sag / .32;
     let cause = table ? "The table bends too far under this load." : "The bridge bends too far under this load.";
     let critical = loadNodes[0]?.target.piece.id;
     let failedJoint;
+    let failure;
     for (const edge of edges) {
+      if (!edge.joint && (tableFlex[edge.id] || tableSway[edge.id])) continue;
       const delta = [0, 1, 2].map(i => displacement[edge.b + i] - displacement[edge.a + i]);
+      if (seismic) {
+        const lateralDelta = [0, 1, 2].map(i => seismic[edge.b + i] - seismic[edge.a + i]);
+        const arm = edge.span * .5;
+        const compression = dot(delta, edge.axis) * edge.axial;
+        const transverse = mul(sub(delta, mul(edge.axis, dot(delta, edge.axis))), edge.gravityFlex ?? 0);
+        const gravityBending = length(transverse) * Math.min(edge.span / 3, edge.arm) * (edge.size / 2) / (pine.bending * edge.inertia);
+        const demand = inertia => {
+          if (edge.joint) return length(add(delta, mul(lateralDelta, inertia))) * edge.flex / (nail.capacity * edge.joint.count);
+          const axialForce = compression + dot(lateralDelta, edge.axis) * edge.axial * inertia;
+          const verticalForce = dot(lateralDelta, edge.vertical) * edge.flex * inertia;
+          const sideForce = dot(lateralDelta, edge.lateral) * edge.sideFlex * inertia;
+          const shear = add(transverse, add(mul(edge.vertical, verticalForce), mul(edge.lateral, sideForce)));
+          const bending = arm * (Math.abs(verticalForce) * edge.height / edge.verticalInertia + Math.abs(sideForce) * edge.width / edge.lateralInertia) / (2 * pine.bending);
+          return Math.max(Math.abs(axialForce) / ((axialForce < 0 ? pine.compression : pine.tension) * edge.area) + gravityBending + bending,
+            1.5 * length(shear) / (pine.shear * edge.area));
+        };
+        const score = Math.max(demand(-acceleration), demand(acceleration));
+        const details = {id: edge.id ?? edge.joint.a, joint: edge.joint, station: edge.station,
+          cause: edge.joint ? "A nailed joint gives way under the combined weight and shaking."
+            : `${byId.get(edge.id).name} gives way under the combined weight and shaking.`};
+        if (score > 1) failure = quakeFailure(failure, acceleration, demand, details);
+        if (score > peak) {
+          peak = score;
+          critical = details.id;
+          failedJoint = details.joint;
+          cause = details.cause;
+        }
+        continue;
+      }
       const along = dot(delta, edge.axis);
       const transverse = length(sub(delta, mul(edge.axis, along))) * edge.flex;
       const score = edge.joint
@@ -1176,8 +1618,11 @@
       cause = "The imported bridge has a gap in its shape between the supports.";
       critical = gap;
     }
-    return {passed: peak <= 1, total, peak, movement, worldSpans, critical, failedJoint, cause, sag: sag * metresPerUnit};
+    if (acceleration && sag / .32 > 1 && (failure?.time ?? Infinity) > 350) failure = {
+      id: loadNodes[0]?.target.piece.id, time: 350, inertia: 0, cause: "The table bends too far under this load."
+    };
+    return {passed: peak <= 1, total, peak, movement, seismicMovement, failure, worldSpans, critical, failedJoint, cause, sag: sag * metresPerUnit};
   }
 
-  window.BridgeModel = {add, sub, mul, dot, cross, length, unit, clamp, presets, tablePresets, shapes, banks, tableFloor, waterLevel, gravity, pine, pineMass, metresPerUnit, toMillimetres, fromMillimetres, millimetres, gapSpan, minimumBearing, sawKerf, minLength, splitPiece, cutSection, timberProfile, worldPoint, basis, mesh, stlGeometry, isStlBridge, fitStlBridge, stlFitLength, touching, bottom, twistAngle, jointPoint, topAt, surfaceAt, weightPlacement, structureBounds, scaleStructure, example, exampleTable, blank, simulate};
+  window.BridgeModel = {add, sub, mul, dot, cross, length, unit, clamp, presets, tablePresets, shapes, banks, tableFloor, waterLevel, gravity, pine, pineMass, metresPerUnit, toMillimetres, fromMillimetres, millimetres, gapSpan, minimumBearing, sawKerf, minLength, splitPiece, cutSection, timberProfile, worldPoint, basis, mesh, stlGeometry, isStlBridge, fitStlBridge, stlFitLength, touching, bottom, twistAngle, jointPoint, topAt, surfaceAt, weightPlacement, weightSize, shakeDirection, quakeFrame, quakeEnd, structureBounds, scaleStructure, example, exampleTable, blank, simulate};
 })();

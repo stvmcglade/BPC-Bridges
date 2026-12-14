@@ -9,14 +9,6 @@
   const progress = (time, start, end) => clamp((time - start) / (end - start), 0, 1);
   const bridgeOrigin = [0, -.22, 0];
   const tableOrigin = [0, 2.45, 0];
-  const quakeDuration = 3400;
-
-  function groundMotion(acceleration, elapsed) {
-    const t = progress(elapsed, 250, quakeDuration);
-    const distance = acceleration * 1.3 * Math.sin(Math.PI * t) * (Math.sin(t * 10 * Math.PI) + .2 * Math.sin(t * 23 * Math.PI));
-    return [distance, 0, distance * .38];
-  }
-
   function rotateAround(point, pivot, axis, angle) {
     if (!angle) return point;
     const v = sub(point, pivot);
@@ -54,18 +46,19 @@
 
   const stlStrips = new WeakMap();
 
-  function splitStlAt(face, x) {
+  function splitStlAt(face, slice, axis) {
     const before = [];
     const after = [];
     face.forEach((point, i) => {
       const next = face[(i + 1) % face.length];
-      const a = point[0] - x;
-      const b = next[0] - x;
+      const a = point[axis] - slice;
+      const b = next[axis] - slice;
       if (a <= 0) before.push(point);
       if (a >= 0) after.push(point);
       if ((a < 0 && b > 0) || (a > 0 && b < 0)) {
         const ratio = a / (a - b);
-        const edge = [x, point[1] + (next[1] - point[1]) * ratio, point[2] + (next[2] - point[2]) * ratio];
+        const edge = add(point, mul(sub(next, point), ratio));
+        edge[axis] = slice;
         before.push(edge);
         after.push(edge);
       }
@@ -73,27 +66,35 @@
     return [before, after];
   }
 
-  function stlSpanFaces(model, samples, origin) {
+  function stlSpanFaces(model, samples, origin, axis, vertical) {
     const cached = stlStrips.get(model);
-    if (cached?.samples === samples) return cached.faces;
+    if (cached && cached.samples === samples && cached.vertical === vertical) return cached.faces;
     // Split only the render mesh so broad, flat STL faces can follow the computed profile.
-    const cuts = samples.map(sample => origin + sample.s);
-    const faces = [];
-    for (let i = 0; i < model.vertices.length; i += 3) {
-      let remaining = model.vertices.slice(i, i + 3);
-      const [a, b, c] = remaining;
-      const start = Math.min(a[0], b[0], c[0]);
-      const end = Math.max(a[0], b[0], c[0]);
-      for (const x of cuts) {
-        if (x <= start + 1e-8) continue;
-        if (x >= end - 1e-8) break;
-        const [strip, next] = splitStlAt(remaining, x);
-        faces.push(strip);
+    const cuts = samples?.map(sample => origin + sample.s) ?? [];
+    function strips(face, cuts, axis) {
+      const result = [];
+      let remaining = face;
+      const values = face.map(point => point[axis]);
+      const start = Math.min(...values);
+      const end = Math.max(...values);
+      for (const slice of cuts) {
+        if (slice <= start + 1e-8) continue;
+        if (slice >= end - 1e-8) break;
+        const [strip, next] = splitStlAt(remaining, slice, axis);
+        result.push(strip);
         remaining = next;
       }
-      faces.push(remaining);
+      result.push(remaining);
+      return result;
     }
-    stlStrips.set(model, {samples, faces});
+    const faces = [];
+    for (let i = 0; i < model.vertices.length; i += 3) {
+      for (const face of strips(model.vertices.slice(i, i + 3), cuts, axis)) {
+        if (vertical) faces.push(...strips(face, vertical, 1));
+        else faces.push(face);
+      }
+    }
+    stlStrips.set(model, {samples, vertical, faces});
     return faces;
   }
 
@@ -337,53 +338,96 @@
       }
     }
 
-    displacement(values, s, magnification) {
+    displacement(values, s, magnification, component = "y") {
       if (!values?.length) return 0;
       const after = values.findIndex(v => v.s >= s);
-      let y = values[after === -1 ? values.length - 1 : after].y;
+      let y = values[after === -1 ? values.length - 1 : after][component];
       if (after > 0) {
         const a = values[after - 1];
         const b = values[after];
-        y = a.y + (b.y - a.y) * (s - a.s) / (b.s - a.s);
+        y = a[component] + (b[component] - a[component]) * (s - a.s) / (b.s - a.s);
       }
       return clamp(y * magnification, -1.3, .5);
     }
 
-    testMotion(piece, result, elapsed, shake = [0, 0, 0]) {
+    testMotion(piece, result, elapsed, quake = null) {
       if (!result) return null;
+      if (result.acceleration && !quake) quake = M.quakeFrame(result.acceleration, elapsed);
+      const shake = quake?.offset ?? [0, 0, 0];
       const pose = result.poses[piece.id];
       const fallTime = pose?.drop ? clamp(Math.sqrt(2 * Math.abs(pose.drop) * M.metresPerUnit / M.gravity) * 1000, 150, 1000) : 0;
       const fallTimeFraction = fallTime ? progress(elapsed, 0, fallTime) : 1;
       const drop = (pose?.drop || 0) * fallTimeFraction ** 2;
       const table = result.workshop === "table";
-      const tipStart = Math.max(result.acceleration ? 850 : 140, fallTime);
+      const tipStart = Math.max(pose?.time ?? 140, fallTime);
       const tip = pose?.angle ? progress(elapsed, tipStart, tipStart + 820) : 0;
       const tilt = (pose?.angle || 0) * tip ** 2;
       const sinking = pose?.lost || false;
       const opacity = !sinking || (table && pose?.angle) ? 1 : 1 - progress(pose.angle ? tip : fallTimeFraction, .73, 1);
       const flex = 1 - (1 - progress(elapsed, 300, 1050)) ** 3;
-      const values = result.movement[piece.id];
+      const tabletop = result.tableFlex?.[piece.id];
+      const sway = result.tableSway?.[piece.id];
+      const seismic = result.seismicMovement?.[piece.id];
+      const steered = (quake?.inertia ?? 0) * 8;
+      const failure = result.failure;
+      const brokenHere = failure?.id === piece.id;
+      const breakTime = failure ? clamp(elapsed - failure.time, 0, 2000) : 0;
+      const fallingDistance = M.gravity * (breakTime / 1000) ** 2 / (2 * M.metresPerUnit);
+      const breakDirection = Math.sign(failure?.inertia || 1);
+      const brokenDrop = Math.min(pose?.breakDrop ?? 0, fallingDistance);
+      const values = tabletop?.values ?? result.movement[piece.id];
       const profile = result.twist[piece.id];
       const axis = M.basis(piece)[0];
       const center = [piece.x, piece.y, piece.z];
       const spansWater = result.worldSpans?.[piece.id];
-      const spanOrigin = spansWater ? piece.x : undefined;
-      const flexingStl = !!(spansWater && flex && values?.length > 1 && !pose?.angle);
-      const sag = spansWater && values ? Math.max(...values.map(value => Math.abs(value.y))) : 0;
+      const spanAxis = tabletop?.axis ?? 0;
+      const spanOrigin = tabletop?.origin ?? (spansWater ? piece.x : undefined);
+      const flexingStl = spanOrigin !== undefined && flex > 0 && values?.length > 1 && !pose?.angle;
+      const sag = spanOrigin !== undefined && values ? Math.max(...values.map(value => Math.abs(value.y))) : 0;
       // Scale the entire curve together to make small deflections visible without flattening the peak.
-      const magnification = spansWater && sag ? Math.min(500, 5 / Math.sqrt(sag), 1.25 / sag) : 12;
-      return {sinking, opacity, values, spanOrigin, flexingStl,
-        transform: (point, s = spansWater ? point[0] - spanOrigin : dot(sub(point, center), axis)) => {
+      const magnification = sag ? Math.min(500, 5 / Math.sqrt(sag), 1.25 / sag) : 12;
+      const collapse = tabletop?.failed && (!quake || brokenHere && failure.plane === undefined)
+        ? quake ? progress(breakTime, 0, 620) ** 2 : progress(elapsed, 950, 1740) ** 2 : 0;
+      const fold = brokenHere && breakTime > 0 && failure.station !== undefined;
+      const stations = seismic && !piece.stl ? seismic : values;
+      return {sinking, opacity, values: stations, spanOrigin, spanAxis, flexingStl, vertical: sway?.slices,
+        transform: (point, s = spanOrigin === undefined ? dot(sub(point, center), axis) : point[spanAxis] - spanOrigin) => {
           let moved = [point[0], point[1] + drop, point[2]];
-          if (pose?.angle) {
+          if (pose?.angle && tilt) {
             moved = rotateAround(moved, pose.pivot, pose.axis, tilt);
             if (!table) moved[1] -= 1.65 * progress(tip, .65, 1) ** 2;
             return add(moved, shake);
           }
           const roll = M.twistAngle(profile, spansWater ? spanOrigin + s : point[0]);
           if (roll) moved = rotateAround(moved, [moved[0], .26, profile.centerZ], [1, 0, 0], clamp(roll * 16, -.34, .34) * flex);
-          if (pose?.rockPivot) moved = rotateAround(moved, pose.rockPivot, [0, 0, 1], -shake[0] * .075);
-          moved[1] += this.displacement(values, s, magnification) * flex;
+          const bend = this.displacement(values, s, magnification) * flex;
+          if (sway) {
+            const rise = clamp((point[1] - sway.base) / sway.height, 0, 1);
+            moved = add(moved, mul(M.shakeDirection, clamp(sway.drift * steered, -1.6, 1.6) * rise ** 2 * (3 - rise) / 2));
+          } else if (seismic) {
+            const local = spanOrigin === undefined ? s : dot(sub(point, center), axis);
+            moved = add(moved, ["x", "y", "z"].map(component => this.displacement(seismic, local, steered, component)));
+          }
+          if (tabletop) {
+            const height = Math.max(0, point[1] - tabletop.base);
+            const rise = clamp(height / tabletop.depth, 0, 1);
+            const overloadShape = collapse && sag ? -this.displacement(values, s, 1 / sag) : 0;
+            const permanentBend = collapse * overloadShape * tabletop.depth * .62;
+            moved[1] += Math.max(-height, (bend - permanentBend) * rise);
+          } else moved[1] += bend;
+          if (brokenHere && breakTime > 0 && sway && failure.plane !== undefined) {
+            const rise = clamp((point[1] - failure.plane) / Math.max(.01, sway.base + sway.height - failure.plane), 0, 1);
+            const slide = progress(breakTime, 0, 630) ** 2 * sway.height * .45 * rise;
+            moved = add(moved, mul(M.shakeDirection, slide * breakDirection));
+            moved[1] -= Math.min(fallingDistance * rise, Math.max(0, moved[1]) * .86 * rise);
+          } else if (fold && brokenDrop < .004) {
+            const fraction = clamp((s - failure.station) / Math.max(.01, piece.l / 2 - failure.station), 0, 1);
+            const fold = progress(breakTime, 0, 540) ** 2 * fraction * Math.min(piece.l * .27, 1.6);
+            const across = M.unit(sub(M.shakeDirection, mul(axis, dot(axis, M.shakeDirection))));
+            moved = add(moved, mul(across, fold * breakDirection));
+            moved[1] -= Math.min(fold * .38, Math.max(0, moved[1]));
+          }
+          moved[1] -= brokenDrop;
           return add(moved, shake);
         }
       };
@@ -417,9 +461,9 @@
 
     collectStl(piece, options) {
       const model = M.stlGeometry(piece);
-      if (options.flexingStl) {
+      if (options.flexingStl || options.vertical) {
         const moved = new Map();
-        for (const face of stlSpanFaces(model, options.values, options.spanOrigin)) {
+        for (const face of stlSpanFaces(model, options.flexingStl ? options.values : null, options.spanOrigin, options.spanAxis, options.vertical)) {
           const world = face.map(point => {
             if (!moved.has(point)) moved.set(point, options.transform(point));
             return moved.get(point);
@@ -482,35 +526,43 @@
     }
 
     collectWeight(load, y, extra = {}) {
-      const scale = clamp(Math.log2(Math.max(1, load.mass) / 5), -1.25, 4.6);
-      const size = .57 + scale * .11;
-      const height = .23 + scale * .042;
+      const {size, height} = M.weightSize(load.mass);
       const color = load.mass <= 5 ? "#8caa96" : load.mass <= 10 ? "#819aa7" : "#aa92b5";
       this.collect(cube(load.x, y + height / 2, load.z, size, height, load.width ?? size), {color, load, ...extra});
       this.collect(cube(load.x, y + height + .057, load.z, size * .47, .114, .16), {color: "#455b57", load, ...extra});
       return height;
     }
 
-    weightMotion(load, placement, motions) {
+    weightMotion(load, placement, motions, quake = false) {
       const main = motions.get(placement?.id);
       if (!main) return null;
-      const contactMotion = (motion, point, x) => motion.transform(point, motion.spanOrigin === undefined ? undefined : x - motion.spanOrigin);
+      const contactMotion = (motion, point, x, z) => motion.transform(point, motion.spanOrigin === undefined
+        ? undefined : (motion.spanAxis === 2 ? z : x) - motion.spanOrigin);
       const supports = placement.width && placement.supports?.filter(contact => motions.has(contact.id) && !motions.get(contact.id).sinking);
-      if (supports?.length > 1) {
+      if (supports?.length > 1 && (!quake || supports.some(contact => contact.id !== placement.id))) {
         const left = supports.reduce((a, b) => a.z < b.z ? a : b);
         const right = supports.reduce((a, b) => a.z > b.z ? a : b);
         if (right.z - left.z > .02) {
           const a = [left.x, left.y, left.z];
           const b = [right.x, right.y, right.z];
-          const movedA = contactMotion(motions.get(left.id), a, left.x);
-          const movedB = contactMotion(motions.get(right.id), b, right.x);
+          const movedA = contactMotion(motions.get(left.id), a, left.x, left.z);
+          const movedB = contactMotion(motions.get(right.id), b, right.x, right.z);
           const ratio = clamp((load.z - left.z) / (right.z - left.z), 0, 1);
           const delta = add(mul(sub(movedA, a), 1 - ratio), mul(sub(movedB, b), ratio));
           const angle = Math.atan2(b[1] - a[1], b[2] - a[2]) - Math.atan2(movedB[1] - movedA[1], movedB[2] - movedA[2]);
           return point => add(rotateAround(point, [load.x, placement.y, load.z], [1, 0, 0], angle), delta);
         }
       }
-      return point => contactMotion(main, point, load.x);
+      if (quake) {
+        const anchor = [load.x, placement.y, load.z];
+        const moved = contactMotion(main, anchor, load.x, load.z);
+        const x = M.unit(sub(contactMotion(main, add(anchor, [.075, 0, 0]), load.x + .075, load.z), moved));
+        const zGuess = sub(contactMotion(main, add(anchor, [0, 0, .075]), load.x, load.z + .075), moved);
+        const y = M.unit(cross(zGuess, x));
+        const z = cross(x, y);
+        return point => add(moved, point.reduce((delta, value, i) => add(delta, mul([x, y, z][i], value - anchor[i])), [0, 0, 0]));
+      }
+      return point => contactMotion(main, point, load.x, load.z);
     }
 
     dimension(label = `${M.millimetres(M.gapSpan)} mm gap`) {
@@ -677,7 +729,7 @@
       ctx.restore();
     }
 
-    drawJoints(data, motion) {
+    drawJoints(data, motion, elapsed) {
       const ctx = this.ctx;
       const pieces = new Map(data.pieces.map(p => [p.id, p]));
       data.nails.forEach(joint => {
@@ -696,7 +748,7 @@
         const [x, y, depth] = this.project(motion.get(a.id)?.transform(point, sa) ?? point);
         const hit = this.pick(x, y);
         if (hit && hit.depth - depth > .16) return;
-        const failed = data.result?.failedJoint;
+        const failed = elapsed >= (data.result?.failure?.time ?? 0) ? data.result?.failedJoint : null;
         const critical = failed?.a === joint.a && failed?.b === joint.b && !data.result.passed;
         for (let i = 0; i < Math.min(3, joint.count); i++) {
           ctx.beginPath();
@@ -736,7 +788,8 @@
         this.previousResult = data.result;
       }
       const elapsed = frame?.elapsed ?? (data.result && !this.reducedMotion?.matches ? time - this.start : Infinity);
-      const shake = data.result?.acceleration ? groundMotion(data.result.acceleration, elapsed) : [0, 0, 0];
+      const quake = data.result?.acceleration ? M.quakeFrame(data.result.acceleration, elapsed) : null;
+      const shake = quake?.offset ?? [0, 0, 0];
       this.floor(table);
       this.faces = [];
       const labels = [];
@@ -755,7 +808,7 @@
       });
       const motion = new Map();
       for (const piece of data.pieces) {
-        const movement = this.testMotion(piece, data.result, elapsed, shake);
+        const movement = this.testMotion(piece, data.result, elapsed, quake);
         if (movement) motion.set(piece.id, movement);
         if (!movement || movement.opacity > 0) this.collect(piece, {piece, color: piece.color, ...movement});
       }
@@ -772,7 +825,7 @@
         const offset = stack.get(key) || 0;
         const startY = top?.y ?? load.y ?? .5;
         const y = startY + offset - (unsupported ? Math.max(.25, startY - (table ? 0 : M.waterLevel) + .48) * fraction ** 2 : 0);
-        const transform = this.weightMotion(shown, top, motion);
+        const transform = this.weightMotion(shown, top, motion, !!quake);
         const height = this.collectWeight(shown, y, {transform, opacity, sinking: movement?.sinking || unsupported});
         stack.set(key, offset + height + .12);
         const point = [load.x, y + height + .27, shown.z];
@@ -787,7 +840,7 @@
       const layer = face => this.eye[1] >= 0 && !face.bank && face.world.every(point => point[1] >= -.07) ? 1 : 0;
       this.faces.forEach(face => { face.layer = layer(face); });
       this.faces.sort((a, b) => a.layer - b.layer || a.depth - b.depth).forEach(face => this.paintFace(face, data));
-      this.drawJoints(data, motion);
+      this.drawJoints(data, motion, elapsed);
       this.dimensionBadge = table ? null : this.dimension(data.spanLabel);
       ctx.textAlign = "center";
       for (const label of labels) {
@@ -810,7 +863,7 @@
         }
       }
       if (!frame) this.selectionGuide(data);
-      if (elapsed < (data.result?.acceleration ? quakeDuration : 1820)) this.request();
+      if (elapsed < (data.result?.acceleration ? M.quakeEnd + 1100 : 1820)) this.request();
     }
   }
 

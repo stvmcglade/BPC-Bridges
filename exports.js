@@ -41,7 +41,7 @@
   }
 
   function videoOverlay(ctx, width, height, elapsed, result) {
-    const outcome = elapsed >= (result.acceleration ? 3400 : 2020);
+    const outcome = elapsed >= (result.acceleration ? M.quakeEnd + 400 : 2020);
     const label = elapsed < 0 ? "Test setup" : outcome ? testHeadline(result)
       : result.acceleration ? `Shaking · ${result.acceleration} g peak` : "Gravity and load applied";
     ctx.save();
@@ -56,7 +56,9 @@
     ctx.fillText(label, 24, 52);
     ctx.textAlign = "right";
     ctx.font = "bold 15px Arial, sans-serif";
-    ctx.fillText(result.total ? `${result.total} kg applied · ${Math.round(result.total * M.gravity)} N` : "Pine self-weight only", width - 24, 40);
+    ctx.fillText(result.total ? result.acceleration
+      ? `${result.total} kg applied · ${Math.round(result.total * M.gravity * result.acceleration)} N peak sideways`
+      : `${result.total} kg applied · ${Math.round(result.total * M.gravity)} N down` : "Pine self-weight only", width - 24, 40);
     ctx.textAlign = "left";
     ctx.fillStyle = "#dcebdd";
     ctx.font = "bold 14px Arial, sans-serif";
@@ -334,18 +336,20 @@
     doc.text(testHeadline(result), margin + 4, 177);
     font(doc, 9.5);
     const force = (result.total * M.gravity).toLocaleString("en-AU", {maximumFractionDigits: 1});
-    doc.text(result.acceleration ? `${result.acceleration} g peak horizontal acceleration / ${result.total} kg applied`
+    doc.text(result.acceleration ? `${result.acceleration} g peak horizontal acceleration / ${result.total} kg applied / ${Math.round(result.total * M.gravity * result.acceleration)} N peak sideways from weights`
       : `${result.total} kg applied / ${force} N downward`, margin + 4, 183);
     const importedBridge = !table && trial.pieces.some(M.isStlBridge);
     const outcome = result.passed
-      ? result.acceleration ? "The table stayed upright in the simulated test."
+      ? result.acceleration ? "The table withstood the simulated shaking with the applied weights."
         : `Estimated sag ${(result.sag * 1000).toFixed(importedBridge ? 2 : 1)} mm${table ? "." : ` / twist ${(result.maxTwist * 180 / Math.PI).toFixed(2)} degrees.`}`
       : result.cause;
     doc.text(doc.splitTextToSize(outcome, usable - 8), margin + 4, 190);
     font(doc, 10, colors.ink, "bold");
     doc.text("Classroom build dimensions", margin, 207);
     font(doc, 9.5, colors.muted);
-    const summary = table ? `The cut list and assembly use build scale 1:${scale}. The tabletop, legs and bracing are tested at their as-designed size. Nail performance is simplified.`
+    const summary = table ? result.acceleration
+      ? `Build scale 1:${scale}. This classroom test estimates pine strength under gravity and sideways inertia. Weights move with the tabletop during shaking.`
+      : `The cut list and assembly use build scale 1:${scale}. The tabletop, legs and bracing are tested at their as-designed size. Nail performance is simplified.`
       : `At 1:${scale}, allow a ${mm(M.gapSpan)} mm clear gap and at least ${mm(M.minimumBearing)} mm of bearing at each end. The cut list and assembly use this scale. Load results refer to the simulated bridge. ${importedBridge ? "Imported bridges are modeled as connected pine." : "Nail performance is simplified."}`;
     doc.text(doc.splitTextToSize(summary, usable), margin, 213);
     font(doc, 9.5, colors.ink, "bold");
